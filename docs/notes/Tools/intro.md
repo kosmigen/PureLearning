@@ -16,15 +16,15 @@ icon: lucide/circle-play
 
 ## Git
 
-
+Git 是由 Linus Torvalds 于 2005 年为管理 Linux 内核开发而创建的免费、开源分布式版本控制系统。它用于高效追踪文件变更、回溯历史版本，并支持多人协同开发。
 
 ## Maven
 
-
+Maven 是 Apache 软件基金会维护的开源项目管理和构建自动化工具，主要用于 Java 项目，也可支持 Kotlin、Scala 等语言。它围绕项目对象模型（POM）运作，重点解决项目构建和依赖管理两大问题。
 
 ## uv
 
-
+uv 是由 Astral 团队（也是知名极速 Python 代码检查工具 Ruff 的开发者）用 Rust 语言编写的新一代 Python 包与项目全能管理器。
 
 ## 更多工具
 
