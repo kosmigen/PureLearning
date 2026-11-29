@@ -1,7 +1,9 @@
 ---
 icon: lucide/house
 title: 首页
-description: 你好，我是 kosmigen。通过软件开发、实验和技术写作探索计算机科学与人工智能，也喜欢阅读和运动。
+description: >-
+  我也一样毫不受驯，我也一样无从传译，我在世界重重的屋顶之上，放声发出我那野性的呐喊。
+  I too am not a bit tamed, I too am untranslatable, I sound my barbaric yawp over the roofs of the world.
 hide:
   - navigation
   - toc
