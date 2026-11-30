@@ -1,0 +1,33 @@
+{% extends "main.html" %}
+
+{% block content %}
+  <div class="kb-now">
+    <header class="kb-now-header">
+      <a class="kb-now-back" href="{{ 'now/' | url }}">← 返回 Now</a>
+      {{ page.content }}
+    </header>
+    {% for year, months in page.meta.now_archive_years.items() %}
+      {% set newest_year = loop.first %}
+      <section class="kb-now-year" aria-labelledby="now-year-{{ year }}">
+        <h2 id="now-year-{{ year }}">{{ year }} 年</h2>
+        {% for month, updates in months.items() %}
+          <details class="kb-now-history"{% if newest_year and loop.first %} open{% endif %}>
+            <summary>{{ month | int }} 月 <span>{{ updates | length }} 条</span></summary>
+            <ol>
+              {% for update in updates %}
+                <li>
+                  <a href="{{ update.url | url }}">
+                    <time datetime="{{ update.date }}">{{ update.date | replace('-', '.') }}</time>
+                    {% if update.title != update.date %}<span>{{ update.title | e }}</span>{% endif %}
+                  </a>
+                </li>
+              {% endfor %}
+            </ol>
+          </details>
+        {% endfor %}
+      </section>
+    {% else %}
+      <p class="kb-now-content--empty">还没有发布近况。</p>
+    {% endfor %}
+  </div>
+{% endblock %}

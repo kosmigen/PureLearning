@@ -94,7 +94,7 @@ hooks:
   - hooks/about_word_count.py
   - hooks/site_output.py
   - hooks/project_cards.py
-  - hooks/now.py
+  - hooks/now_snapshots.py
   - hooks/navigation_icons.py
   - hooks/diagrams.py
   - hooks/site_components.py

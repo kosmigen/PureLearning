@@ -1,4 +1,4 @@
-"""Publish dated Now snapshots and show the latest one at /now/."""
+"""Publish dated snapshots, their archive, and the latest Now page."""
 
 from datetime import date
 from pathlib import PurePosixPath
@@ -12,6 +12,11 @@ from markdown.treeprocessors import Treeprocessor
 from mkdocs.exceptions import ConfigurationError
 from mkdocs.plugins import event_priority
 from mkdocs.utils.meta import get_data
+
+
+_NOW_INDEX = "now/index.md"
+_NOW_ARCHIVE = "now/archive.md"
+_RECENT_COUNT = 3
 
 
 class NowRelativeLinks(Treeprocessor):
@@ -59,7 +64,7 @@ def on_files(files, *, config):
     dates = {}
     for file in list(files):
         path = PurePosixPath(file.src_uri)
-        if not path.is_relative_to("now") or not file.is_documentation_page() or file.src_uri == "now/index.md":
+        if not path.is_relative_to("now") or not file.is_documentation_page() or file.src_uri in (_NOW_INDEX, _NOW_ARCHIVE):
             continue
 
         try:
@@ -102,24 +107,36 @@ def on_files(files, *, config):
 
 @event_priority(100)
 def on_page_markdown(markdown, *, page, config, files):
-    if not PurePosixPath(page.file.src_uri).is_relative_to("now"):
+    source = page.file.src_uri
+    if not PurePosixPath(source).is_relative_to("now"):
         return
 
     entries = config.extra["_now_entries"]
-    is_index = page.file.src_uri == "now/index.md"
-    current = (entries[0] if entries else None) if is_index else next(
-        entry for entry in entries if entry["source"] == page.file.src_uri
-    )
+    page.meta["hide"] = ["navigation", "toc"]
+    if source == _NOW_ARCHIVE:
+        years = {}
+        for entry in entries:
+            year, month, _ = entry["date"].split("-")
+            years.setdefault(year, {}).setdefault(month, []).append(entry)
+        page.meta.update(template="now-archive.html", now_archive_years=years)
+        return
+
+    archive = files.get_file_from_path(_NOW_ARCHIVE)
     page.meta.update({
         "template": "now.html",
-        "hide": ["navigation", "toc"],
-        "now_entries": entries,
-        "now_entry": current,
-        "now_is_index": is_index,
+        "now_archive_url": archive.url if archive else None,
+        "now_is_index": source == _NOW_INDEX,
+        "now_total": len(entries),
     })
-    if current and current == entries[0]:
-        if is_index:
-            return current["markdown"]
+    if source == _NOW_INDEX:
+        if entries:
+            page.meta.update(now_entry=entries[0], now_recent=entries[1:_RECENT_COUNT + 1])
+            return entries[0]["markdown"]
+        return
+
+    current = next(entry for entry in entries if entry["source"] == source)
+    page.meta.update(now_entry=current, now_recent=entries[:_RECENT_COUNT])
+    if current == entries[0]:
         # The latest entry is searchable at /now/ and also keeps its permalink.
         search = page.meta.get("search") or {}
         page.meta["search"] = {**search, "exclude": True}

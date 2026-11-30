@@ -120,11 +120,23 @@
   font-size: .75rem;
   text-decoration: none;
 }
-.kb-now-history time { flex-shrink: 0; color: var(--color-faint); font-size: .65rem; }
+.kb-now-history time,
+.md-typeset .kb-now-history a.kb-now-archive-link { font-size: .65rem; }
+.kb-now-history time { flex-shrink: 0; color: var(--color-faint); }
 .kb-now-history small { margin-left: auto; color: var(--color-faint); font-size: .6rem; }
 .md-typeset .kb-now-history a:hover,
 .md-typeset .kb-now-back:hover { color: var(--color-accent-strong); }
 .kb-now :is(a, summary):focus-visible { outline: 2px solid var(--color-focus); outline-offset: 4px; }
+
+.md-typeset .kb-now-history a.kb-now-archive-link {
+  display: inline-flex;
+  column-gap: .35rem;
+  color: var(--color-muted);
+}
+.md-typeset .kb-now-history a.kb-now-archive-link:hover { color: var(--color-accent-strong); }
+
+.md-typeset .kb-now-year h2 { margin: 2rem 0 .65rem; font-size: 1rem; }
+.md-typeset .kb-now-year details.kb-now-history { margin: 0; }
 
 .md-typeset .kb-now-colophon {
   margin: 2.4rem 0 0;

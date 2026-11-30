@@ -140,7 +140,7 @@ categories:
 
 ## Now 近况
 
-`docs/now/index.md` 是固定入口，没有已发布记录时展示其中的空状态文案。每期近况可放在 `docs/now/` 的子目录中，推荐按年份组织，例如 `docs/now/2026/2026-11-09.md`；原来直接放在根目录的日期文件仍可使用。文件名日期是排序依据，接受 `YYYY-MM-DD.md` 与月、日不补零的 `YYYY-M-D.md`；展示和排序统一使用完整日期，同一天只能有一份已发布记录。`title` 可选，正文从二级标题开始。`hooks/now.py` 递归收集记录，按日期倒序挑选最新的非草稿正文展示在 `/now/`；历史地址按实际目录生成，例如 `/now/2026/2026-11-09/`，底部 `Past updates` 可回看全部已发布记录。
+`docs/now/index.md` 是固定入口，没有已发布记录时展示其中的空状态文案。每期近况可放在 `docs/now/` 的子目录中，推荐按年份组织，例如 `docs/now/2026/2026-11-09.md`；原来直接放在根目录的日期文件仍可使用。文件名日期是排序依据，接受 `YYYY-MM-DD.md` 与月、日不补零的 `YYYY-M-D.md`；展示和排序统一使用完整日期，同一天只能有一份已发布记录。`title` 可选，正文从二级标题开始。`hooks/now_snapshots.py` 递归收集记录，按日期倒序挑选最新的非草稿正文展示在 `/now/`。`Past updates` 保留折叠样式和发布总数，展开后最多显示三条链接，Now 首页从最新正文之前一期开始。列表底部的「View archive」链接到 `/now/archive/`，按年月回看全部记录，默认展开最新月份。单期记录保留原有路径，例如 `/now/2026/2026-11-09/`。
 
 Now 标题下的共享介绍在 `docs/now/.meta.yml` 的 `intro` 中维护，由现有 Material `meta` 插件传给入口与历史页；模板只读取内容，不硬编码介绍文案。多行内容使用 YAML 的 `|`，样式保留手动换行与空行，长句自然折行。将 `intro` 设为 `""` 即可隐藏，不额外增加脚本或 hook 配置。
 
@@ -170,7 +170,7 @@ Now 的 `draft: true` 会在生成导航、搜索和页面之前排除该文件�
 | `docs/assets/stylesheets/projects.css` | 项目卡片配色、响应式网格和组件未加载时的基础布局 |
 | `docs/assets/javascripts/projects.mjs` | 按需加载本地组件、处理预览成功和失败，兼容即时导航 |
 | `hooks/project_cards.py` | 校验项目元数据，在 Markdown 转换前生成可搜索卡片；根据网址生成 thum.io 首页预览地址 |
-| `hooks/now.py`、`overrides/now.html`、`docs/assets/stylesheets/now.css` | Now 日期版本、草稿排除、最新正文与历史记录 |
+| `hooks/now_snapshots.py`、`overrides/now.html`、`overrides/now-archive.html`、`docs/assets/stylesheets/now.css` | Now 日期版本、草稿排除、最新正文与历史归档 |
 | `docs/assets/stylesheets/blog.css` | 博客样式统一入口；导入字体及 `blog/` 下四个模块 |
 | `docs/assets/stylesheets/blog/common.css` | 共享链接状态与辅助交互规则 |
 | `docs/assets/stylesheets/blog/index.css`、`blog/post.css`、`blog/meta.css` | 分别负责列表与归档、正文与文章目录、作者标签与阅读统计 |

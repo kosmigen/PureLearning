@@ -21,20 +21,25 @@
     <div class="kb-now-content{% if not entry %} kb-now-content--empty{% endif %}">
       {{ page.content }}
     </div>
-    {% if page.meta.now_entries %}
+    {% if page.meta.now_total %}
       <details class="kb-now-history">
-        <summary>Past updates <span>{{ page.meta.now_entries | length }}</span></summary>
-        <ol>
-          {% for update in page.meta.now_entries %}
-            <li>
-              <a href="{{ update.url | url }}"{% if entry and entry.source == update.source and not page.meta.now_is_index %} aria-current="page"{% endif %}>
-                <time datetime="{{ update.date }}">{{ update.date | replace('-', '.') }}</time>
-                {% if update.title != update.date %}<span>{{ update.title }}</span>{% endif %}
-                {% if loop.first %}<small>Latest</small>{% endif %}
-              </a>
-            </li>
-          {% endfor %}
-        </ol>
+        <summary>Past updates <span>{{ page.meta.now_total }}</span></summary>
+        {% if page.meta.now_recent or page.meta.now_archive_url %}
+          <ol>
+            {% for update in page.meta.now_recent %}
+              <li>
+                <a href="{{ update.url | url }}"{% if not page.meta.now_is_index and entry.source == update.source %} aria-current="page"{% endif %}>
+                  <time datetime="{{ update.date }}">{{ update.date | replace('-', '.') }}</time>
+                  {% if update.title != update.date %}<span>{{ update.title | e }}</span>{% endif %}
+                  {% if not page.meta.now_is_index and loop.first %}<small>Latest</small>{% endif %}
+                </a>
+              </li>
+            {% endfor %}
+            {% if page.meta.now_archive_url %}
+              <li><a class="kb-now-archive-link" href="{{ page.meta.now_archive_url | url }}">View archive <span aria-hidden="true">→</span></a></li>
+            {% endif %}
+          </ol>
+        {% endif %}
       </details>
     {% endif %}
     <p class="kb-now-colophon">A <a href="https://nownownow.com/about">/now page</a>.</p>

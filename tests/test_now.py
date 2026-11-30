@@ -36,6 +36,7 @@ class NowTests(unittest.TestCase):
         (self.docs / "index.md").write_text("# Home")
         (self.docs / "reading.md").write_text("# Reading")
         (self.now / "index.md").write_text("---\ntitle: Now\n---\n\nNo updates yet.")
+        (self.now / "archive.md").write_text("# 近况归档\n")
         (self.now / ".nav.yml").write_text("append_unmatched: true\nnav:\n  - index.md\n")
         (self.now / ".meta.yml").write_text("intro: Shared introduction\n")
         (self.now / "picture.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
@@ -72,8 +73,11 @@ class NowTests(unittest.TestCase):
         self.assertNotIn("EARLIER_BODY", latest)
         self.assertIn("EARLIER_BODY", earlier)
         self.assertNotIn("LATEST_BODY", earlier)
-        self.assertLess(latest.index('datetime="2026-11-09"', latest.index('class="kb-now-history"')),
-                        latest.index('datetime="2026-11-03"', latest.index('class="kb-now-history"')))
+        history = latest.split('<details class="kb-now-history">', 1)[1].split("</details>", 1)[0]
+        self.assertIn("<summary>Past updates <span>2</span></summary>", history)
+        self.assertIn('datetime="2026-11-03"', history)
+        self.assertNotIn('datetime="2026-11-09"', history)
+        self.assertIn('<li><a class="kb-now-archive-link" href="archive/">View archive', history)
         self.assertIn('class="kb-now-back"', earlier)
         for path in ("now/index.html", "now/2026-11-09/index.html"):
             with self.subTest(path=path):
@@ -106,9 +110,13 @@ class NowTests(unittest.TestCase):
         latest = self.read("now/index.html")
         self.assertIn("NOVEMBER_BODY", latest)
         self.assertNotIn("FEBRUARY_BODY", latest)
-        history = latest[latest.index('class="kb-now-history"'):]
-        self.assertLess(history.index('datetime="2026-11-09"'), history.index('datetime="2026-02-10"'))
-        self.assertLess(history.index('datetime="2026-02-10"'), history.index('datetime="2025-12-31"'))
+        archive = self.read("now/archive/index.html")
+        self.assertLess(archive.index('id="now-year-2026"'), archive.index('id="now-year-2025"'))
+        self.assertLess(archive.index('datetime="2026-11-09"'), archive.index('datetime="2026-02-10"'))
+        self.assertLess(archive.index('datetime="2026-02-10"'), archive.index('datetime="2025-12-31"'))
+        self.assertIn('<details class="kb-now-history" open>\n            <summary>11 月', archive)
+        self.assertEqual(archive.count('<details class="kb-now-history" open>'), 1)
+        self.assertNotIn("2099", archive)
         for path in ("now/index.html", "now/2026/2026-11-9/index.html"):
             with self.subTest(path=path):
                 html = self.read(path)
@@ -139,6 +147,24 @@ class NowTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "Now 日期重复"):
             build(self.config)
 
+    def test_history_stays_short_while_archive_includes_every_post(self):
+        for day in range(1, 7):
+            self.write_entry(f"2026-11-{day:02}", "Now update")
+        build(self.config)
+
+        for path, recent in (("now/index.html", (5, 4, 3)), ("now/2026-11-01/index.html", (6, 5, 4))):
+            with self.subTest(path=path):
+                history = self.read(path).split('<details class="kb-now-history">', 1)[1].split("</details>", 1)[0]
+                self.assertIn("<summary>Past updates <span>6</span></summary>", history)
+                self.assertEqual(history.count("<time datetime="), 3)
+                positions = [history.index(f'datetime="2026-11-{day:02}"') for day in recent]
+                self.assertEqual(positions, sorted(positions))
+
+        archive = self.read("now/archive/index.html")
+        self.assertEqual(archive.count("<time datetime="), 6)
+        for day in range(1, 7):
+            self.assertIn(f'href="../2026-11-{day:02}/"', archive)
+
     def test_rebuilding_after_unpublishing_chooses_previous_then_empty_state(self):
         self.write_entry("2026-11-03", "EARLIER_BODY")
         self.write_entry("2026-11-09", "LATEST_BODY")
@@ -153,6 +179,7 @@ class NowTests(unittest.TestCase):
         build(self.config)
         self.assertIn("No updates yet.", self.read("now/index.html"))
         self.assertNotIn('class="kb-now-history"', self.read("now/index.html"))
+        self.assertIn("还没有发布近况。", self.read("now/archive/index.html"))
         search = json.loads(self.read("search/search_index.json"))
         self.assertFalse(any("PRIVATE" in doc["text"] for doc in search["docs"]))
 
