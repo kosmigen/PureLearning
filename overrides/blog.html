@@ -1,9 +1,11 @@
 {% extends "main.html" %}
 
 {% block container %}
+  {% set show_intro = not page.meta.hide_blog_intro and (page.meta.description or page.content | trim) %}
+  {% set first_heading = page.toc | first %}
   <div class="md-content" data-md-component="content">
     <div class="md-content__inner kb-blog-index">
-      {% if not page.meta.hide_blog_intro and (page.meta.description or page.content | trim) %}
+      {% if show_intro %}
         <header class="md-typeset kb-blog-index__intro">
           {% if page.meta.description %}
             <p>{{ page.meta.description }}</p>
@@ -16,7 +18,8 @@
         {% include "partials/blog-random.html" %}
       {% endif %}
 
-      <ol class="kb-blog-index__posts" aria-label="博客文章">
+      {# Material's skip link still uses the first heading when the intro is hidden. #}
+      <ol class="kb-blog-index__posts" aria-label="博客文章"{% if not show_intro and first_heading is defined %} id="{{ first_heading.id | e }}" tabindex="-1"{% endif %}>
         {% for post in posts %}
           <li class="kb-blog-index__entry">
             {% include "partials/post.html" %}
