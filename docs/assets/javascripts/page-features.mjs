@@ -2,6 +2,7 @@ const features = [
   [".kb-home", () => import("./home-animation.mjs")],
   ["[data-home-grainient]", () => import("./home-grainient.mjs")],
   [".kb-projects", () => import("./projects.mjs")],
+  ["[data-blog-random]", () => import("./blog-random.mjs")],
   [".kb-diagram", () => import("./diagram-drag.mjs")],
   [".kb-bend-marquee", () => import("./bending-marquee.mjs")],
   ["[data-kb-globe]", () => import("./hometown-globe.mjs")],

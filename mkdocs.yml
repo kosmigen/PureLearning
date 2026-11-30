@@ -88,6 +88,8 @@ hooks:
   - hooks/icon_assets.py
   - hooks/image_captions.py
   - hooks/blog_metadata.py
+  - hooks/blog_feed.py
+  - hooks/blog_random.py
   - hooks/blog_thumbnails.py
   - hooks/about_word_count.py
   - hooks/site_output.py

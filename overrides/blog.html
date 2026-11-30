@@ -12,6 +12,10 @@
         </header>
       {% endif %}
 
+      {% if page.file.src_uri == "blog/index.md" %}
+        {% include "partials/blog-random.html" %}
+      {% endif %}
+
       <ol class="kb-blog-index__posts" aria-label="博客文章">
         {% for post in posts %}
           <li class="kb-blog-index__entry">

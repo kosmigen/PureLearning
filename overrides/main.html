@@ -1,5 +1,12 @@
 {% extends "base.html" %}
 
+{% block extrahead %}
+  {{ super() }}
+  {% if blog_feed_path %}
+    <link rel="alternate" type="application/rss+xml" title="{{ config.site_name | e }} 博客" href="{{ blog_feed_path | url | e }}">
+  {% endif %}
+{% endblock %}
+
 {% block site_nav %}
   {% set hidden = "navigation" in page.meta.get("hide", []) %}
   {% set first = page.toc | first %}

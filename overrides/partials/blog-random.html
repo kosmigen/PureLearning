@@ -1,0 +1,10 @@
+{% set choices = blog_random_post_urls | reject("equalto", page.url) | list %}
+{% if choices %}
+  <div class="kb-blog-random">
+    <a class="kb-blog-random__link" href="{{ choices[0] | url | e }}"
+       data-blog-random='{{ choices | map("url") | list | tojson }}'>
+      <span aria-hidden="true">{% include ".icons/lucide/shuffle.svg" %}</span>
+      随便逛逛
+    </a>
+  </div>
+{% endif %}
