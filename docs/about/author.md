@@ -6,7 +6,7 @@ hide_h1: true
 ---
 
 <div class="kb-bend-marquee" aria-hidden="true"
-     data-items="What I cannot create, I do not understand.|Life is the flower for which love is the honey.|A contented mind is a perpetual feast.|"
+     data-items="What I cannot create, I do not understand.|星星之火，可以燎原。|Life is the flower for which love is the honey.|A contented mind is a perpetual feast.|一万年太久，只争朝夕！"
      data-separator="✳︎"
      data-rows="1"
      data-bend="60"
