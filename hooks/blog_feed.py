@@ -10,7 +10,7 @@ from markdown import markdown
 from mkdocs.structure.files import File
 
 
-_FEED_PATH = "feed_rss_created.xml"
+_FEED_PATH = "feed_rss.xml"
 _ATOM = "http://www.w3.org/2005/Atom"
 
 
@@ -64,9 +64,9 @@ def on_env(env, *, config, files):
     register_namespace("atom", _ATOM)
     rss = Element("rss", version="2.0")
     channel = SubElement(rss, "channel")
-    SubElement(channel, "title").text = f"{config.site_name} 博客"
+    SubElement(channel, "title").text = f"{config.site_name[0].upper() + config.site_name[1:]}"
     SubElement(channel, "link").text = urljoin(config.site_url, blog.blog.url)
-    SubElement(channel, "description").text = f"{config.site_name} 的博客文章与随笔"
+    SubElement(channel, "description").text = "I too am not a bit tamed, I too am untranslatable, I sound my barbaric yawp over the roofs of the world."
     SubElement(channel, "language").text = config.theme["language"]
     SubElement(channel, f"{{{_ATOM}}}link", {
         "href": urljoin(config.site_url, _FEED_PATH),
