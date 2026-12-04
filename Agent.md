@@ -101,7 +101,7 @@ node --check docs/assets/javascripts/sidebar-state.mjs
 - 侧栏图标与内容一起维护：目录在自己的 `.nav.yml` 顶层设置 `icon`，单篇页面在 front matter 中设置 `icon`。值为主题图标名（如 `lucide/coffee`），省略或写 `icon: ""` 时不显示图标。目录行与 index 页面合并时，目录的显式设置优先，目录未设置时读取 index 页的 `icon`。目录图标只作用于自身，不传给所有下级页面；手机一级栏目保持无前置图标。不要恢复 `extra.navigation_icons` 的标题映射。
 - Lucide 来自官方 `lucide-static` 1.69.0 构建依赖，支持该版本提供的全部 SVG 名称，不再逐个下载到 `overrides/.icons/lucide/`。`hooks/icon_assets.py` 在模板环境中按需读取 `node_modules/lucide-static/icons/`，保留项目自定义 SVG 与主题图标的优先级，只把实际使用的 SVG 嵌入网页；自动发布完整许可证。`node_modules/` 不提交，也不复制整套图标库、图标字体或浏览器图标脚本到网站。升级版本需同时更新依赖和锁文件并验证。
 - Markdown 内部链接优先指向相对 `.md` 源文件；Jinja2 模板中的站内路径通过 `| url` 处理。不要把部署域名或错误的根路径硬编码进普通站内链接。
-- `.nav.yml` 中的 `ignore` 只影响导航，不会阻止页面构建。`docs/404.md` 由 `overrides/404.html` 提供真正的站点 404 内容。
+- `.nav.yml` 中的 `ignore` 只影响导航，不会阻止页面构建。站点 404 直接由 `overrides/404.html` 生成。
 - 未列入导航不代表不构建或不发布。普通 Markdown 文档不能仅靠 `.nav.yml` 隐藏来实现草稿隔离。
 
 ### 网址迁移
@@ -117,7 +117,7 @@ node --check docs/assets/javascripts/sidebar-state.mjs
 - `<!-- more -->` 是摘要分界，放在摘要之后、正文之前。
 - `draft: true` 的文章默认不进入生产构建；当前 Material 默认 `draft_on_serve: true`，因此 `mkdocs serve` 会显示博客草稿。这条规则只适用于博客插件管理的文章。
 - `docs/blog/posts/.meta.yml` 提供默认作者 ID。展示名称、简介和头像在 `docs/blog/.authors.yml` 修改；点击作者后的完整介绍页是 `docs/about/author.md`。显示名称与内部作者 ID 不要混淆。
-- 博客阅读页采用正文与右侧目录两列，不显示左侧信息栏。标题下首行以纯文字展示作者、日期及可选更新日期；下一行按留白分组展示标签、阅读时长与字数，统计样式与列表一致，不显示头像、简介引用块、分隔点或标签胶囊。作者姓名可点击查看介绍，简介保留为悬停提示；上一篇、下一篇位于文末。窄屏自然换行。移动端布局以 https://zensical.org/docs/create-your-site/ 为参考：48px 单行页眉，左上圆角导航浮层，文章右下独立目录按钮；点一次在内容上方展开 `On this page`，不需要打开导航抽屉。桌面保留正文与右侧目录，不显示左侧信息栏；目录标题由 `markdown_extensions.toc.title` 统一设置。
+- 博客阅读页默认居中单列。单篇文章设置 `show_toc: true` 后，桌面显示正文与右侧目录，手机通过右下角按钮打开 `On this page` 弹层。目录只列二级标题，缺少二级标题或设置 `hide: [toc]` 时隐藏目录和按钮。目录标题由 `markdown_extensions.toc.title` 统一设置。标题下首行以纯文字展示作者、日期及可选更新日期；下一行按留白分组展示标签、阅读时长与字数，统计样式与列表一致，不显示头像、简介引用块、分隔点或标签胶囊。作者姓名可点击查看介绍，简介保留为悬停提示；上一篇、下一篇位于文末。窄屏自然换行。移动端布局以 https://zensical.org/docs/create-your-site/ 为参考，采用 48px 单行页眉和左上圆角导航浮层。
 - 封面使用 `image`，可配 `image_alt`。`image_layout: top` 或 `side` 控制列表和时间归档的封面布局，默认 `top`。详情页封面在文章信息下方居中显示，保留原图比例。页脚近期文章的缩略图从 `image` 生成。拼成 `iamge_layout` 会产生明确构建警告。完整写作与元数据说明见 `handbook/网站内容编辑手册.md`。
 
 文章示例（日期替换为实际发布日期，`categories` 可省略）：
@@ -155,7 +155,7 @@ Now 的 `draft: true` 会在生成导航、搜索和页面之前排除该文件�
 | `overrides/blog.html`、`overrides/partials/post.html` | 博客列表、摘要与可选封面 |
 | `overrides/blog-post.html`、`overrides/partials/content.html` | 博客正文布局、元信息与文章切换；正文无 h1 时注入页面标题（front matter 的 `hide_h1: true` 则完全不渲染 h1）；移动端共用全站菜单及独立目录弹层，桌面隐藏左栏 |
 | `overrides/partials/blog-post-meta.html` | 标题下方的作者、日期、纯文字标签与阅读统计 |
-| `overrides/404.html` | 复用 `docs/404.md` 的自定义 404 |
+| `overrides/404.html` | 直接生成发布目录根部的 `404.html` |
 | `docs/assets/stylesheets/extra.css` | 文档阅读样式与全站基础覆盖 |
 | `docs/assets/stylesheets/tokens.css` | 全站字体、字号、间距与明暗配色变量 |
 | `docs/assets/stylesheets/site.css` | 主题色与顶部导航 |
@@ -181,20 +181,20 @@ Now 的 `draft: true` 会在生成导航、搜索和页面之前排除该文件�
 | `docs/assets/javascripts/math.mjs`、`docs/assets/javascripts/vendor/mathjax/tex-svg.js` | `pymdownx.arithmatex` 的公式渲染：含 `.arithmatex` 的页面按需加载自托管 MathJax 3.2.2（SVG 输出，`currentColor` 跟随明暗主题），即时导航后重新排版；许可证在 `docs/assets/licenses/mathjax.txt` |
 | `docs/assets/stylesheets/hometown-globe.css`、`docs/assets/javascripts/hometown-globe.mjs`、`docs/assets/javascripts/vendor/cobe.esm.js` | 关于作者页的 COBE 点阵地球（使用 vendor 中的 2.0.1）。COBE 绘制球体和教育地点之间的弧线，学校使用旋转的黑色三棱锥和照片卡片，海外地标使用彩色图标。支持自动旋转和拖拽，离屏、后台或开启减少动态效果时暂停自动动画。许可证在 `docs/assets/licenses/cobe.txt` |
 | `docs/assets/stylesheets/not-found.css` | 腾讯公益 404 的整屏布局与独立“返回首页”入口 |
-| `hooks/blog_metadata.py` | 中英文混合字数与阅读时长；显式 `readtime` 优先 |
+| `hooks/blog_metadata.py` | 中英文混合字数与阅读时长；显式 `readtime` 优先。为开启目录的博文筛选二级标题 |
 | `hooks/blog_thumbnails.py` | 按日期获取最近三篇已发布博客，从 `image` 构建页脚 WebP 缩略图；已有 `thumbnail` 优先。远程封面生成的 WebP 缓存在 `.cache/blog-thumbnails/` 并按 URL 复用，后续构建不再联网；同 URL 换图需删除缓存 |
 | `overrides/partials/nav-item.html` | 保留 Material 9.7.7 导航宏，读取本地目录 / 页面图标，保留栏目显示名称、整行状态容器与顶层标题标记；手机一级栏目由 `nav.html` 单独渲染为纯文字展开项 |
 | `hooks/navigation_icons.py` | 构建时读取各目录 `.nav.yml` 的 `icon`，按物理目录绑定图标，验证图标名；复用固定版本 awesome-nav 的解析树处理别名、虚拟分组与单子项目录。博客归档从 `docs/blog/archive/.nav.yml` 读取，Tags 在 `docs/blog/tags.md` 中维护；不增加浏览器脚本 |
 | `hooks/icon_assets.py` | 在其他模板环境处理前提供 Lucide 依赖的 SVG 加载器，保持项目与主题覆盖优先级；发布 `assets/licenses/lucide.txt`，依赖缺失时提示安装命令 |
 | `hooks/diagrams.py` | 为 Mermaid 添加滚动容器，横向流程图可拖动 |
 
-样式加载入口是 `mkdocs.yml` 的 `extra_css`。加载顺序为文档基础、页眉、搜索、侧栏，再到各页面与页脚。内部导入包括 `extra.css` → `tokens.css`、`blog.css` → `blog-fonts.css` 与 `blog/{common,index,post,meta}.css`，以及 `projects.css` → 本地 Web Awesome 主题。不要把导入文件又重复加入页面。拆分样式时保留选择器、声明与必要的覆盖顺序，并核对拆分前后的浏览器计算样式。
+全站样式在 `mkdocs.yml` 的 `extra_css` 中加载，包括文档基础、页眉、搜索、侧栏和页脚。页面专用样式按路径或模板在 `overrides/main.html` 中加载，404 样式由 `overrides/404.html` 加载。内部导入包括 `extra.css` → `tokens.css`、`blog.css` → `blog-fonts.css` 与 `blog/{common,index,post,meta}.css`，以及 `projects.css` → 本地 Web Awesome 主题。不要把导入文件又重复加入页面。拆分样式时保留选择器、声明与必要的覆盖顺序，并核对拆分前后的浏览器计算样式。
 
 全站使用中性白、浅灰和深灰作为大面积底色，正文与顶部导航保留 VitePress 风格的蓝色强调色。侧栏、手机菜单和独立目录组件使用中性色，选中与悬停背景统一为 `--color-surface` 浅灰（深色模式为深灰），文字、图标和箭头统一使用中性文字色；`.kb-nav-row` 是整行状态容器，带链接与展开箭头的条目也只使用一个完整背景，内部不重复画色块。按用户偏好避免恢复米黄底色和泛黄的纸张色调；配色统一维护在 `tokens.css` 中。
 
 桌面主导航由自定义页眉居中显示，右侧提供主题切换和搜索。主题切换沿用 Material 的原生三态循环与偏好保存，图标从固定版本的 Lucide 依赖中读取日月、太阳和月亮星星，保留其许可证；`site.css` 将这些描边图标设为无填充。首页和页脚提供 GitHub 联系方式，页脚从 `repo_url` 生成 Issues 反馈链接。
 
-`overrides/main.html` 统一挂载全站导航和右侧目录。`hide: [navigation]` 在桌面隐藏左栏，手机仍提供配置中的全站入口。桌面树和手机树使用不同 ID 前缀，避免重复控件；手机根分类初始收起，一级标题默认仅展开、不跳转（`mobile_direct_link: true` 的栏目除外）；原 index 入口保留为下级页面链接。子分类原位展开。桌面状态脚本读取根节点的 `data-nav-key`，避免展示名称改变后丢失已有开合与滚动状态。
+`overrides/main.html` 统一挂载全站导航和右侧目录。`hide: [navigation]` 在桌面隐藏左栏并跳过桌面菜单渲染，手机仍提供配置中的全站入口。桌面树和手机树使用不同 ID 前缀，避免重复控件；手机根分类初始收起，一级标题默认仅展开、不跳转（`mobile_direct_link: true` 的栏目除外）；原 index 入口保留为下级页面链接。子分类原位展开。桌面状态脚本读取根节点的 `data-nav-key`，避免展示名称改变后丢失已有开合与滚动状态。
 
 文档阅读、博客正文、首页和界面文字有各自的字体与字号作用域。博客正文使用自托管 Charter；更换字体或资源时保留对应授权文件，不把不同字体的许可证混用。
 
@@ -218,7 +218,7 @@ Java 内容遵循 [Java 文档编写规范](handbook/Java文档编写规范.md)�
 
 主站部署在 Cloudflare Workers：连接 Git 仓库后，Workers Builds 依次执行 `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && npm ci --ignore-scripts && .venv/bin/mkdocs build --strict`，再用 `npx wrangler deploy` 按仓库的 `wrangler.jsonc` 发布 `site/` 并启用自定义 404；自定义域名为 `https://kosmigen.com/`，构建变量建议 `PYTHON_VERSION=3.13`、`NODE_VERSION=22`。`site_url` 通过 `!ENV` 读取 `SITE_URL`，未设置时使用 `https://kosmigen.com/`。
 
-GitHub Pages 作为备用部署由 `.github/workflows/deploy-pages.yml` 管理：推送 `main` 或手动触发工作流，使用 Python 3.13 与 Node.js 22，安装 `requirements.txt` 并运行 `npm ci --ignore-scripts`，先执行 `python -m unittest discover -s tests` 和自定义顶层 `.mjs` / `.js` 的 `node --check`，再以 `SITE_URL=https://kosmigen.github.io/PureLearning/` 执行 `mkdocs build --strict`，上传 `site/` 后部署。CI 中 Python 命令使用已配置的环境，不带 `.venv/bin/`。当前 `cancel-in-progress: false`，后续触发不会按此设置自动取消正在执行的同组工作流。
+GitHub Pages 作为备用部署由 `.github/workflows/deploy-pages.yml` 管理：推送 `main` 或手动触发工作流，使用 Python 3.13 与 Node.js 22，安装 `requirements.txt` 并运行 `npm ci --ignore-scripts`，先构建并检查主站，导航测试复用该产物。随后执行 `python -m unittest discover -s tests` 和自定义顶层 `.mjs` / `.js` 的 `node --check`，再以 `SITE_URL=https://kosmigen.github.io/PureLearning/` 执行 `mkdocs build --strict`，上传 `site/` 后部署。CI 中 Python 命令使用已配置的环境，不带 `.venv/bin/`。当前 `cancel-in-progress: false`，后续触发不会按此设置自动取消正在执行的同组工作流。
 
 ## CodeGraph
 
