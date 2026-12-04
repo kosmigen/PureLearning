@@ -34,7 +34,7 @@ hide_h1: true
 <div class="kb-hometown-globe" aria-hidden="true"
      data-kb-globe
      data-points='[
-       {"name":"河北师范大学","subtitle":"本科·软件工程","image":"assets/images/author/Hebei Normal University.jpg","imageAlt":"河北师范大学校园","lat":37.9966,"lng":114.5149},
+       {"name":"河北师范大学","subtitle":"本科·软件工程","image":"assets/images/author/hebei-normal-university.webp","imageAlt":"河北师范大学校园","lat":37.9966,"lng":114.5149},
        {"name":"西南交通大学","subtitle":"硕士·软件工程","image":"assets/images/author/Southwest Jiaotong University.jpg","imageAlt":"西南交通大学九里校区","lat":30.7018,"lng":104.0498}
      ]'
      data-landmarks='[
