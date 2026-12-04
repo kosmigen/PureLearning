@@ -81,7 +81,7 @@ assert process_payment_flat(alice, 800) == "余额不足"
 ### 条件表达式（三元运算符 `x if condition else y`）
 
 Python 的**条件表达式（Conditional Expression，PEP 308）**语法为：
-$$\text{true\_value} \;\; \mathbf{if} \;\; \text{condition} \;\; \mathbf{else} \;\; \text{false\_value}$$
+$\text{true_value} \;\; \mathbf{if} \;\; \text{condition} \;\; \mathbf{else} \;\; \text{false_value}$
 
 - **惰性短路求值**：先求值中间的 `condition`；若为真，**仅求值并返回 `true_value`**（`false_value` 完全不执行）；反之**仅求值并返回 `false_value`**。
 - **语法完整性**：与 `if` 语句不同，条件表达式**必须带有 `else` 分支**（否则当条件为假时表达式将无法产出值，直接报 `SyntaxError`）。
@@ -111,6 +111,7 @@ Python 没有 C 语言风格的 `for (int i = 0; i < n; i++)` 三段式计数循
 3. 当迭代器耗尽并抛出 **`StopIteration` 异常**时，`for` 循环自动捕获该异常并正常结束循环。
 
 当确实需要按固定整数步长循环时，使用内置的 **`range(start, stop[, step])`**：
+
 - **`range` 不是生成器，而是一个惰性不可变序列对象（Lazy Sequence）**：无论范围多大（如 `range(10**18)`），它在内存中**只存储 `start`、`stop`、`step` 三个整数**，占用恒定的 **$O(1)$ 内存空间**！
 - **支持 $O(1)$ 数学计算**：`len(r)`、下标访问 `r[i]`、切片 `r[a:b]` 以及整数成员检测 `x in r`（Python 3 对整数在 `range` 中的 `in` 检测直接通过 `(x - start) % step == 0` 数学公式计算，无需遍历，复杂度为 **$O(1)$**！）。
 
@@ -133,6 +134,7 @@ assert list(range(10, 0, -3)) == [10, 7, 4, 1]  # 负步长递减序列
 `while condition:` 循环适用于**事先无法预知迭代次数**、需要围绕某个动态状态持续轮询或收敛的场景（如事件循环、流式 I/O 分块读取、二分查找、指数退避重试）。
 
 工程编写 `while` 循环的三大范式：
+
 1. **结合海象运算符 `:=` 读取流**：`while chunk := stream.read(4096):` 彻底消除了传统“循环外先读一次、循环体末尾再读一次”的重复代码。
 2. **显式上限防护（Guard Limit）**：在编写网络重试、树父节点向上回溯或数值收敛的 `while` 循环时，**务必设置最大迭代次数或超时阈值**，防止外部脏数据导致生产进程死循环挂死。
 
@@ -481,6 +483,7 @@ assert x == "outer_value"  # 外层 x 完好无损
 当处理海量数据流（如十万行日志文件、大型数据库游标）或只需将转换结果传给 `sum()`、`max()`、`min()`、`any()`、`all()`、`"".join()` 等消费函数时，如果使用列表推导式 `[...]`，解释器必须先在内存中一次性分配并填满包含所有元素的完整列表。
 
 将其方括号 `[]` 替换为圆括号 **`()`** 即得到**生成器表达式（Generator Expression）**：
+
 - **惰性按需计算（Lazy Evaluation）**：定义生成器表达式时不会执行任何循环体代码，只返回一个极小的生成器迭代器对象；每当外部对其调用一次 `next()`，才即时计算并产出一个元素，算完即释放。
 - **$O(1)$ 恒定内存开销**：无论数据总量是 100 条还是 1 亿条，生成器表达式本身只占用大约 **200 字节**的固定栈帧状态内存。
 - **一次性消费（Single-pass Exhaustion）**：生成器只能从头到尾遍历**一次**！遍历耗尽后再次对其迭代将得到空结果。

@@ -130,7 +130,7 @@ Python 3 最重大的架构演进之一就是彻底划清了**人类可读文本
 - **`str`（Unicode 码点序列）**：逻辑上是由一个个 **Unicode 码点（Code Point，取值范围 `U+0000` ~ `U+10FFFF`）**组成的不可变序列。内置函数 `ord(char)` 返回字符的整数码点，`chr(code)` 将码点还原为字符。在 CPython 内部（PEP 393 弹性字符串表示），解释器会根据字符串中最大码点自动采用 Latin-1（每字符 1 字节）、UCS-2（2 字节）或 UCS-4（4 字节）定宽数组存储，从而保证 **`s[i]` 下标访问与 `len(s)` 永远是严格 $O(1)$ 时间复杂度**。
 - **`bytes`（0~255 原始字节序列）**：存储在磁盘或通过网络传输的原始字节流。
 - **编码与解码（三明治模型 Unicode Sandwich）**：
-  $$\text{str (内存中的 Unicode 文本)} \underset{\text{bytes.decode('utf-8')}}{\overset{\text{str.encode('utf-8')}}{\rightleftharpoons}} \text{bytes (外部 I/O 字节流)}$$
+  $\text{str (内存中的 Unicode 文本)} \underset{\text{bytes.decode('utf-8')}}{\overset{\text{str.encode('utf-8')}}{\rightleftharpoons}} \text{bytes (外部 I/O 字节流)}$
 
 ```python
 text = "Python 编程 🚀"
@@ -371,6 +371,7 @@ assert [u["name"] for u in users] == ["Alice", "Bob", "Charlie"]
 - **单元素元组必须在元素后加尾随逗号：`(42,)` 或 `42,`**。如果写成 `(42)`，圆括号只被当作算术分组括号，结果仍然是整数 `42`！
 
 **`tuple` 相比 `list` 的底层性能与内存优势**：
+
 1. **单块连续内存布局**：`list` 需要分两次分配内存（`PyListObject` 头部 + 独立的动态指针数组 `ob_item`）且预留了超额扩容空槽；而 `tuple`（`PyTupleObject`）长度固定，直接将对象头部与元素指针内联分配在**同一块紧凑的连续内存**中，无任何多余空槽。
 2. **常量折叠与自由列表缓存（Freelist）**：像 `(1, 2, 3)` 这样的字面量元组在编译期直接作为常量存入字节码 `co_consts`，运行期零构造开销；且 CPython 内部缓存了小尺寸元组的内存块以加速复用。
 3. **可哈希（Hashable）**：只要元组内所有元素都可哈希，元组本身即可作为 `dict` 的复合键或放入 `set` 中。
@@ -452,12 +453,15 @@ Python 3.6 重构、**Python 3.7 正式写入语言规范**的**紧凑字典（C
 ```
 
 这一精妙设计带来了三大收益：
+
 - **内存体积暴降 20%~25%**；
 - **天然保留键的首次插入顺序（Insertion Order Preserved）**，且迭代时直接顺序扫描紧凑数组 `dk_entries`，无需跳过空哈希桶，遍历速度大幅提升（注意：**对已存在的键重新赋新值不会改变其原有的插入顺序**；删除后再重新插入则会排到末尾）；
 - 查找、插入、删除的平均时间复杂度均为 **$O(1)$**。
 
 **键的可哈希（Hashable）契约**：
+
 能够作为 `dict` 的键（或 `set` 的元素）的对象必须**可哈希**，即满足两条铁律：
+
 1. 实现了 `__hash__()` 方法（返回一个在整个对象生命周期内**永不改变**的 `int`）与 `__eq__()` 方法；
 2. **若 `a == b`，则必须满足 `hash(a) == hash(b)`**。
 

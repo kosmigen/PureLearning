@@ -317,7 +317,7 @@ assert l1 is l2  # l2 也被修改了！
 
 “元组（`tuple`）是不可变的”这句话的精确定义是：**元组内部存储的“元素对象引用槽位（即各个元素指向的 `id`）”不可增删或更换**。它并不保证槽位所指向的目标对象自身内部状态不可变！
 
-如果一个元组内部包含列表、字典等可变对象，我们既可以就地修改该列表，又会造成该元组**无法被哈希（Unhashable）**：
+如果一个元组内部包含列表、字典等可变对象，那么不仅里面的可变对象依然可以被就地修改，整个元组也会因此**失去可哈希性（变为 Unhashable）**，无法作为字典的键或集合的元素：
 
 ```python
 # 元组持有一个 int 引用和一个 list 引用
@@ -497,7 +497,7 @@ Python 3 的除法与取模运算有两处与 C / Java 截然不同的设计，�
    - `//`（Floor Division）执行**向下取整（向负无穷 $-\infty$ 方向取整）**，而不是 C / Java 的向零截断（Truncate toward zero）。若操作数均为 `int` 则返回 `int`；若任一操作数为 `float` 则返回向下取整后的 `float`（如 `7.0 // 2 == 3.0`）。
 2. **取模 `%` 与 `divmod()` 恒等式**：
    在 Python 中，整数除法与取模永远严格满足欧几里得恒等式：
-   $$(a \mathbin{//} b) \times b + (a \bmod b) == a$$
+   $(a \mathbin{//} b) \times b + (a \bmod b) == a$
    同时，**余数 `a % b` 的符号永远与除数 `b` 的符号一致（或为 0）**（而 C / Java 中余数符号与被除数 `a` 一致）。内置函数 `divmod(a, b)` 可在一次底层运算中同时返回 `(a // b, a % b)` 元组。
 
 | 表达式 | Python 结果（向 $-\infty$ 地板除，余数同除数符号） | C / Java 结果（向 $0$ 截断，余数同被除数符号） | 验证 `(a // b) * b + (a % b)` |
@@ -650,6 +650,7 @@ assert (True or False and False) is True  # 等价于 True or (False and False)
 ### 练习 1：排查配置合并中的“可变引用共享”与 `+=` 陷阱
 
 阅读下方管理服务环境配置的代码片段。我们在 `BASE_CONFIG` 的基础上构造了 `dev_config` 和 `prod_config`，并分别修改了它们的超时时间、环境变量字典和白名单列表。请分析执行完这段代码后：
+
 1. `BASE_CONFIG["retries"]`、`BASE_CONFIG["env"]`、`BASE_CONFIG["allow_hosts"]`、`BASE_CONFIG["middlewares"]` 的值分别变成了什么？为什么？
 2. 如何修复代码，使得 `dev_config` 和 `prod_config` 的任何修改都彻底不影响 `BASE_CONFIG` 及彼此？
 
@@ -713,6 +714,7 @@ prod_config["middlewares"] += ("rate_limit",)
 ### 练习 2：利用海象运算符 `:=` 与真值测试规范重构参数清洗函数
 
 下面的 `clean_and_scale` 函数存在两处典型的代码异味与一处隐蔽的真值测试 Bug：
+
 1. **Bug**：当调用方传入合法的缩放系数 `scale=0.0` 时，`factor = scale or 1.0` 会因为 `0.0` 是 Falsy 而错误地将 `factor` 变成 `1.0`。
 2. **代码异味**：列表推导式中对每个元素调用了两次 `parse_metric(raw)`，不仅浪费 CPU，还使代码冗长。
 
