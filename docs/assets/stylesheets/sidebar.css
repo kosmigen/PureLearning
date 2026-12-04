@@ -111,6 +111,7 @@
     padding-block: 0;
     padding-inline-start: .6rem;
     overflow: hidden;
+    box-shadow: none;
   }
 
   .kb-navigation--mobile .md-nav__toggle:checked ~ .md-nav__link .md-nav__icon::after {
