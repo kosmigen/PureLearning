@@ -6,7 +6,6 @@ site_author: kosmigen
 site_url: !ENV [SITE_URL, &primary_origin "https://kosmigen.com/"]
 repo_url: https://github.com/kosmigen/PureLearning
 edit_uri: ""
-not_in_nav: /404.md
 copyright: Copyright &copy; 2026 kosmigen
 
 # Also watch the theme override templates so `mkdocs serve` rebuilds when

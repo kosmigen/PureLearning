@@ -19,7 +19,7 @@ def on_env(env, *, config, files):
     total = 0
     for file in files.documentation_pages():
         page = file.page
-        if file.generated_by or file.src_uri == "404.md" or not page or not page.content:
+        if file.generated_by or not page or not page.content:
             continue
         if page.meta.get("draft") or (page.meta.get("now_is_index") and page.meta.get("now_entry")):
             # The latest Now entry also has its own dated page.

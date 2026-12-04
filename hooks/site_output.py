@@ -34,8 +34,6 @@ def on_env(env, *, config, files):
 
 
 def on_page_context(context, *, page, config, nav):
-    if page.file.src_uri == "404.md":
-        page.canonical_url = None
-    elif urlsplit(config.site_url or "").hostname == "kosmigen.github.io":
+    if urlsplit(config.site_url or "").hostname == "kosmigen.github.io":
         page.canonical_url = urljoin(config.extra["canonical_origin"], page.url)
     return context

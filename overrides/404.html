@@ -1,30 +1,19 @@
 {% extends "main.html" %}
 
-{# Markdown pages are rendered before static theme templates are built. #}
-{% set not_found = namespace(page=page if page and page.file.src_uri == "404.md" else none) %}
-{% for file in pages if file.src_uri == "404.md" %}
-  {% set not_found.page = file.page %}
-{% endfor %}
-
 {% block htmltitle %}
-  <title>{{ (not_found.page.title if not_found.page else "页面未找到") | e }} - {{ config.site_name | e }}</title>
+  <title>公益 404 - {{ config.site_name | e }}</title>
 {% endblock %}
 
 {% block extrahead %}
   {{ super() }}
-  {% if not_found.page %}
-    {# Resolve Markdown links from their source page, even on missing nested URLs. #}
-    <base href="{{ not_found.page.url | url | e }}">
-  {% endif %}
+  <link rel="stylesheet" href="{{ 'assets/stylesheets/not-found.css' | url }}">
   <meta name="robots" content="noindex">
 {% endblock %}
 
 {% block content %}
-  {% if not_found.page %}
-    {{ not_found.page.content }}
-  {% else %}
-    <h1>页面未找到</h1>
-  {% endif %}
+  <div class="kb-not-found">
+    <iframe class="kb-not-found__frame" src="https://wx.gtimg.com/core/404.html" title="腾讯公益 404" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
+  </div>
   <nav class="kb-not-found__actions" aria-label="404 页面操作">
     <a class="kb-not-found__home" href="{{ nav.homepage.url | url }}">← 返回首页</a>
     <a class="kb-not-found__provider" href="https://wx.gtimg.com/core/404.html" target="_blank" rel="noopener noreferrer">打开腾讯公益页面 ↗</a>

@@ -170,6 +170,12 @@ class NavigationLayoutTests(unittest.TestCase):
                 self.assertEqual(button["aria-expanded"], "false")
                 self.assertEqual(Counter(page.ids)[button["aria-controls"]], 1)
 
+    def test_only_the_error_template_outputs_a_404_page(self):
+        error_page = (self.site / "404.html").read_text()
+        self.assertIn('content="noindex"', error_page)
+        self.assertIn('title="腾讯公益 404"', error_page)
+        self.assertFalse((self.site / "404/index.html").exists())
+
     def test_pages_without_toc_have_no_floating_control(self):
         for path in ("index.html", "projects/index.html", "404.html"):
             with self.subTest(page=path):
