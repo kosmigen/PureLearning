@@ -1,9 +1,14 @@
 icon: lucide/omega
 
 nav:
-  - 模块与包: 01-modules-and-packages
-  - 环境与依赖: 02-env-and-dependencies
-  - 测试与 Mock: 03-testing-and-mocking
-  - 调试与性能剖析: 04-debugging-and-profiling
-  - 代码质量与日志: 05-code-quality-and-logging
-  - 打包与 CI/CD: 06-packaging-and-ci-cd
+  - overview.md
+  - 01-project-layout-and-entrypoints.md
+  - 02-pyproject-and-uv.md
+  - 03-configuration-and-secrets.md
+  - 04-logging-and-observability.md
+  - 05-linting-and-formatting.md
+  - 06-static-type-checking.md
+  - 07-pytest-and-mocking.md
+  - 08-test-design-and-coverage.md
+  - 09-debugging-and-profiling.md
+  - 10-packaging-and-ci-cd.md
