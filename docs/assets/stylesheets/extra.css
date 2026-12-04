@@ -49,6 +49,27 @@ pre {
   overflow-wrap: anywhere;
 }
 
+.md-typeset .video-container > iframe {
+  display: block;
+  width: 100%;
+  max-width: 720px;
+  min-height: 200px;
+  aspect-ratio: 16 / 9;
+  margin-inline: auto;
+  border: 0;
+}
+
+.md-typeset .video-container:has(> iframe[src^="https://open.douyin.com/player/video?"]) {
+  container-type: inline-size;
+  max-width: 720px;
+  margin-inline: auto;
+}
+
+/* The desktop player adds a 35px bar below the 16:9 video. */
+.md-typeset .video-container > iframe[src^="https://open.douyin.com/player/video?"] {
+  height: calc(56.25cqw + 35px);
+}
+
 .md-typeset :is(h1, h2, h3, h4, h5, h6) {
   font-family: var(--font-body);
   font-style: normal;

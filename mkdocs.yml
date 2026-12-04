@@ -69,6 +69,8 @@ plugins:
         - zh
         - en
   - awesome-nav
+  - mkdocs-video:
+      css_style: {}
   - meta
   - blog:
       post_url_format: "{date}/{slug}"
@@ -87,6 +89,7 @@ plugins:
 hooks:
   - hooks/icon_assets.py
   - hooks/image_captions.py
+  - hooks/video_embeds.py
   - hooks/blog_metadata.py
   - hooks/blog_feed.py
   - hooks/blog_random.py
