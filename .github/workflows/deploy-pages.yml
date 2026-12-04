@@ -40,8 +40,13 @@ jobs:
       - name: Install icon assets
         run: npm ci --ignore-scripts
 
+      - name: Check the main-site build
+        run: |
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/kosmigen-main"
+          python scripts/check_site.py "$RUNNER_TEMP/kosmigen-main" https://kosmigen.com/
+
       - name: Test build hooks
-        run: python -m unittest discover -s tests
+        run: KOSMIGEN_TEST_SITE_DIR="$RUNNER_TEMP/kosmigen-main" python -m unittest discover -s tests
 
       - name: Check custom JavaScript syntax
         run: |
@@ -52,11 +57,6 @@ jobs:
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
-
-      - name: Check the main-site build
-        run: |
-          mkdocs build --strict --site-dir "$RUNNER_TEMP/kosmigen-main"
-          python scripts/check_site.py "$RUNNER_TEMP/kosmigen-main" https://kosmigen.com/
 
       - name: Build documentation
         env:

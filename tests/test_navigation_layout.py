@@ -3,12 +3,10 @@
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
-import tempfile
 import unittest
 from urllib.parse import urljoin
 
-from mkdocs.commands.build import build
-from mkdocs.config import load_config
+from site_fixture import built_site
 
 
 class PageNavigation(HTMLParser):
@@ -89,14 +87,7 @@ class PageNavigation(HTMLParser):
 class NavigationLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.temporary.cleanup)
-        repository = Path(__file__).resolve().parents[1]
-        cls.config = load_config(
-            str(repository / "mkdocs.yml"), strict=True, site_dir=cls.temporary.name
-        )
-        build(cls.config)
-        cls.site = Path(cls.temporary.name)
+        cls.site, cls.config = built_site()
 
     def test_menus_use_header_labels_order_and_targets(self):
         sections = self.config.extra["site_navigation"]

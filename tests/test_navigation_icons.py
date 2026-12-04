@@ -10,6 +10,8 @@ from mkdocs.commands.build import build
 from mkdocs.config import load_config
 from mkdocs.exceptions import ConfigurationError
 
+from site_fixture import built_site
+
 
 class IconRows(HTMLParser):
     def __init__(self, html):
@@ -150,9 +152,7 @@ class NavigationIconTests(unittest.TestCase):
                 self.write(path, original)
 
     def test_existing_site_icons_and_generated_archive_use_local_configuration(self):
-        config = load_config(str(self.repository / "mkdocs.yml"), strict=True,
-                             site_dir=str(self.site))
-        build(config)
+        self.site, config = built_site()
         self.assertNotIn("navigation_icons", config.extra)
         rows = self.rows("blog/index.html")
         self.assert_icon(rows, "时间归档", "archive")
