@@ -1,10 +1,11 @@
-"""Compute CJK-aware word counts and reading times for blog posts."""
+"""Prepare reading statistics and the optional table of contents for blog posts."""
 
 from __future__ import annotations
 
 import logging
 import math
 import re
+from copy import copy
 
 from mkdocs.plugins import event_priority
 
@@ -67,3 +68,21 @@ def on_page_markdown(markdown, *, page, config, files):
     # An explicit `readtime` value in front matter always wins.
     if not page.config.readtime:
         page.config.readtime = reading_time
+
+
+def on_page_context(context, *, page, config, nav):
+    if page.meta.get("template") != "blog-post.html":
+        return
+
+    sections = []
+    context["blog_post_toc"] = sections
+    if page.meta.get("show_toc") is not True:
+        return
+
+    for heading in page.toc:
+        candidates = heading.children if heading.level == 1 else (heading,)
+        for candidate in candidates:
+            if candidate.level == 2:
+                section = copy(candidate)
+                section.children = []
+                sections.append(section)

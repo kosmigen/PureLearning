@@ -9,7 +9,8 @@
 
 {% block site_nav %}
   {% set hidden = "navigation" in page.meta.get("hide", []) %}
-  {% set first = page.toc | first %}
+  {% set toc_page = {"toc": blog_post_toc} if blog_post_toc is defined else page %}
+  {% set first = toc_page.toc | first %}
   {% set has_toc = "toc" not in page.meta.get("hide", []) and first and (first.level != 1 or first.children) %}
   <div class="md-sidebar md-sidebar--primary{% if hidden %} kb-sidebar--desktop-hidden{% endif %}" data-md-component="sidebar" data-md-type="navigation">
     <div class="md-sidebar__scrollwrap">
@@ -29,7 +30,11 @@
         </div>
       {% endif %}
       <div class="md-sidebar__inner" id="__page_toc">
-        {% include "partials/toc.html" %}
+        {% if has_toc or blog_post_toc is undefined %}
+          {% with page = toc_page %}
+            {% include "partials/toc.html" %}
+          {% endwith %}
+        {% endif %}
       </div>
     </div>
   </div>
