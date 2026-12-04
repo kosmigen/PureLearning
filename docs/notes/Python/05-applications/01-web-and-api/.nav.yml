@@ -1,5 +1,7 @@
+icon: lucide/globe
+
 nav:
-  - 00-http-fundamentals.md
-  - 01-fastapi-core.md
+  - 01-http-and-api-contracts.md
   - 02-pydantic-v2.md
-  - 03-api-persistence-and-deployment.md
+  - 03-fastapi-core.md
+  - 04-api-persistence-and-deployment.md
