@@ -22,12 +22,15 @@ class PageNavigation(HTMLParser):
         self.drawer_toc_controls = []
         self.mobile_groups = []
         self.mobile_links = []
+        self.stylesheets = []
         self.group = None
         self.feed(source)
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
         classes = attrs.get("class", "").split()
+        if tag == "link" and attrs.get("rel") == "stylesheet":
+            self.stylesheets.append(attrs["href"])
         if attrs.get("id"):
             self.ids.append(attrs["id"])
         if tag == "nav":
@@ -107,12 +110,21 @@ class NavigationLayoutTests(unittest.TestCase):
                     for section in sections]
         for path in pages:
             with self.subTest(page=str(path)):
-                page = PageNavigation((self.site / path).read_text())
+                source = (self.site / path).read_text()
+                page = PageNavigation(source)
                 base = urljoin(self.config.site_url, path.as_posix())
-                for kind in ("kb-site-navigation", "kb-navigation--desktop"):
-                    actual = [(link["text"].strip(), urljoin(base, link["href"]))
-                              for link in page.menus[kind]]
-                    self.assertEqual(actual, expected)
+                header = [(link["text"].strip(), urljoin(base, link["href"]))
+                          for link in page.menus["kb-site-navigation"]]
+                self.assertEqual(header, expected)
+                desktop = page.menus.get("kb-navigation--desktop")
+                if "kb-sidebar--desktop-hidden" in source:
+                    self.assertIsNone(desktop)
+                else:
+                    self.assertIsNotNone(desktop)
+                    self.assertEqual(
+                        [(link["text"].strip(), urljoin(base, link["href"])) for link in desktop],
+                        expected,
+                    )
                 expandable = [section for section in sections
                               if not section.get("mobile_direct_link", False)]
                 self.assertEqual([group["text"].strip() for group in page.mobile_groups],
@@ -169,6 +181,25 @@ class NavigationLayoutTests(unittest.TestCase):
                 self.assertEqual(button["aria-label"], "On this page")
                 self.assertEqual(button["aria-expanded"], "false")
                 self.assertEqual(Counter(page.ids)[button["aria-controls"]], 1)
+
+    def test_pages_only_load_their_own_feature_styles(self):
+        stylesheet_groups = {
+            "index.html": {"home"},
+            "blog/index.html": {"blog"},
+            "blog/tags/index.html": {"blog"},
+            "projects/index.html": {"projects"},
+            "now/index.html": {"now"},
+            "now/archive/index.html": {"now"},
+            "about/author/index.html": {"author-skills", "bending-marquee", "hometown-globe"},
+            "notes/overview/index.html": set(),
+            "404.html": {"not-found"},
+        }
+        feature_styles = set().union(*stylesheet_groups.values())
+        for path, expected in stylesheet_groups.items():
+            with self.subTest(page=path):
+                page = PageNavigation((self.site / path).read_text())
+                self.assertEqual({Path(href).stem for href in page.stylesheets} & feature_styles,
+                                 expected)
 
     def test_only_the_error_template_outputs_a_404_page(self):
         error_page = (self.site / "404.html").read_text()

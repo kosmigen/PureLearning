@@ -2,6 +2,23 @@
 
 {% block extrahead %}
   {{ super() }}
+  {% if page %}
+    {% set styles = [] %}
+    {% if page.file.src_uri == "index.md" %}
+      {% set styles = ["home"] %}
+    {% elif page.file.src_uri == "about/author.md" %}
+      {% set styles = ["bending-marquee", "hometown-globe", "author-skills"] %}
+    {% elif page.meta.template == "projects.html" %}
+      {% set styles = ["projects"] %}
+    {% elif page.meta.template in ["now.html", "now-archive.html"] %}
+      {% set styles = ["now"] %}
+    {% elif page.url.startswith("blog/") %}
+      {% set styles = ["blog"] %}
+    {% endif %}
+    {% for style in styles %}
+      <link rel="stylesheet" href="{{ ('assets/stylesheets/' ~ style ~ '.css') | url }}">
+    {% endfor %}
+  {% endif %}
   {% if blog_feed_path %}
     <link rel="alternate" type="application/rss+xml" title="{{ config.site_name | e }} 博客" href="{{ blog_feed_path | url | e }}">
   {% endif %}

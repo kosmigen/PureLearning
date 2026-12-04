@@ -188,15 +188,7 @@ extra_css:
   - assets/stylesheets/site.css
   - assets/stylesheets/search.css
   - assets/stylesheets/sidebar.css
-  - assets/stylesheets/home.css
-  - assets/stylesheets/projects.css
-  - assets/stylesheets/now.css
-  - assets/stylesheets/blog.css
   - assets/stylesheets/footer.css
-  - assets/stylesheets/not-found.css
-  - assets/stylesheets/bending-marquee.css
-  - assets/stylesheets/hometown-globe.css
-  - assets/stylesheets/author-skills.css
 
 extra_javascript:
   - assets/javascripts/site-navigation.mjs

@@ -52,7 +52,6 @@
   --text-xs: 0.68rem;
   --text-sm: 0.78rem;
   --text-base: 0.88rem;
-  --text-lg: clamp(0.96rem, 0.6vw + 0.78rem, 1.06rem);
   --text-reading: clamp(0.85rem, 0.8rem + 0.15vw, 0.9rem);
   /* Hugging Face docs scale; independent of Material's responsive rem size. */
   --text-doc-body: 16.8px;
