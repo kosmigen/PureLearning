@@ -583,6 +583,7 @@ target = decorator(target)
 ```
 
 **关键生命周期区分**：
+
 - **模块加载期（Import Time / Definition Time）**：当模块被导入、解释器执行到 `@decorator` 下的 `def target()` 时，`decorator(target)` **会立即执行**！
 - **函数运行期（Call Time）**：只有当业务代码真正调用 `target()` 时，由装饰器内部返回的包装函数 `wrapper()` 才会被触发执行。
 
@@ -591,12 +592,14 @@ target = decorator(target)
 编写装饰器时，通常会返回一个内部闭包函数 `wrapper` 替换原函数 `func`。如果不做额外处理，外部看到的函数名（`__name__`）、文档字符串（`__doc__`）和类型注解（`__annotations__`）都会变成 `wrapper` 的信息，导致调试日志、Sphinx 文档生成、FastAPI/Pydantic 签名自省彻底失效。
 
 必须始终使用标准库的 `@functools.wraps(func)` 装饰内部 `wrapper` 函数：
+
 1. 它会自动拷贝原函数的 `__module__`、`__name__`、`__qualname__`、`__doc__`、`__annotations__` 和 `__type_params__`（Python 3.12+），并合并更新 `__dict__`；
 2. 它会在 `wrapper` 上设置 **`__wrapped__ = func`** 属性，使 `inspect.signature()` 能够自动穿透装饰器还原真实签名，也允许调用方在必要时通过 `func.__wrapped__` 绕过装饰器直接调用原函数。
 
 ### 处理任意参数签名（`*args, **kwargs`）与装饰器返回值透传
 
 一个通用的函数装饰器模板必须满足两点：
+
 1. `wrapper(*args, **kwargs)` 使用可变位置与可变关键字参数接收任意调用实参，并原样透传给 `func(*args, **kwargs)`；
 2. **显式捕获并 `return` 原函数的返回值**，切勿遗漏 `return` 导致原函数返回值被吞噬为 `None`。
 
@@ -794,6 +797,7 @@ Python 并非纯函数式语言，但它吸收了函数式编程中最实用的�
 **核心语法限制**：`lambda` 冒号右侧**只能包含单个表达式（Single Expression）**，绝不能包含赋值语句（`=`，但可使用 `:=` 海象表达式）、`return`、`try/except`、`while` 等语句块。
 
 **工程适用边界**：
+
 - **推荐场景**：作为 `sorted()`、`min()`、`max()` 等高阶函数的短小 `key` 回调，且逻辑一眼可读。
 - **反模式警告（PEP 8）**：**永远不要将 `lambda` 赋值给具名变量**（如 `f = lambda x: x + 1`）。一旦需要绑定名字，必须使用 `def f(x): return x + 1`，否则回溯栈（Traceback）和调试器中只会显示令人困惑的 `<lambda>`。
 
