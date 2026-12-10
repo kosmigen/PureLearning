@@ -4,7 +4,7 @@ import argparse
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 
 class Page(HTMLParser):
@@ -36,7 +36,8 @@ def check_site(site, base_url):
         yield f"{site}: no generated HTML pages"
     for path, page in sorted(pages.items()):
         relative = path.relative_to(site).as_posix()
-        page_url = urljoin(base_url, relative.removesuffix("index.html"))
+        page_path = quote(relative.removesuffix("index.html"))
+        page_url = urljoin(base_url, page_path)
         effective_base = urljoin(page_url, page.base)
         for element_id, count in page.ids.items():
             if count > 1:
