@@ -1,0 +1,4 @@
+User-agent: *
+Disallow:
+
+Sitemap: https://kosmigen.com/sitemap.xml

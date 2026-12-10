@@ -1,5 +1,6 @@
 ---
 icon: lucide/book-open
+description: 一想到还有那么多事可以弄明白，多好啊！
 ---
 
 # 技术文档
