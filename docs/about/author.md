@@ -120,6 +120,14 @@ AI 时代，所谓的技能的用处真得还有那么重要吗？我认为的�
   author: 王小波
   cover: https://raw.githubusercontent.com/kosmigen/picgo-pictures/master/20261115090044991.jpg
   note: 人活在世上，就是为了忍受摧残，一直到死。想明白了这一点，一切都能泰然处之。
+- title: 白银时代
+  author: 王小波
+  cover: https://raw.githubusercontent.com/kosmigen/picgo-pictures/master/20261207084741930.jpg
+  note: “将来的世界是银子的。” 老师在热力学课上说的，没头没尾，是个谜。
+- title: 黑铁时代
+  author: 王小波
+  cover: https://raw.githubusercontent.com/kosmigen/picgo-pictures/master/20261207085154614.jpeg
+  note: 活下去的诀窍是：保持愚蠢，又不能知道自己有多蠢。
 ```
 
 ### 2024 年
@@ -133,6 +141,10 @@ AI 时代，所谓的技能的用处真得还有那么重要吗？我认为的�
   author: 余华
   cover: https://raw.githubusercontent.com/kosmigen/picgo-pictures/master/20261115084931638.jpg
   note: 只要一家人天天在一起，也就不在乎什么福分了。
+- title: 许三观卖血记
+  author: 余华
+  cover: https://raw.githubusercontent.com/kosmigen/picgo-pictures/master/20261207082345677.jpeg
+  note: 许三观卖了一辈子血，最后一次想为自己卖血时，血站不要了。他在街上哭着走，说：“以后家里要是再遇上灾祸，我怎么办啊？”
 ```
 
 ### 2023 年
