@@ -38,6 +38,18 @@
   --color-accent-soft: rgba(100, 108, 255, 0.14);
   --color-focus: #5672cd;
 
+  /* GitHub theme from the MicroLighter demo. */
+  --color-code-surface: #ffffff;
+  --color-code-rule: #d4d4d4;
+  --color-code-ink: #24292f;
+  --color-code-comment: #6e7781;
+  --color-code-keyword: #cf222e;
+  --color-code-string: #0a3069;
+  --color-code-function: #8250df;
+  --color-code-constant: #0550ae;
+  --color-code-variable: #953800;
+  --color-code-tag: #116329;
+
   --space-1: 0.25rem;
   --space-2: 0.5rem;
   --space-3: 0.75rem;
@@ -93,4 +105,15 @@
   --color-accent-ink: #1b1d21;
   --color-accent-soft: rgba(100, 108, 255, 0.16);
   --color-focus: #a8b1ff;
+
+  --color-code-surface: #0d1117;
+  --color-code-rule: #383838;
+  --color-code-ink: #c9d1d9;
+  --color-code-comment: #8b949e;
+  --color-code-keyword: #ff7b72;
+  --color-code-string: #a5d6ff;
+  --color-code-function: #d2a8ff;
+  --color-code-constant: #79c0ff;
+  --color-code-variable: #ffa657;
+  --color-code-tag: #7ee787;
 }

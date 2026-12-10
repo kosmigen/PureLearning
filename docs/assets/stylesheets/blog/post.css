@@ -85,12 +85,7 @@
   text-underline-offset: 0.2em;
 }
 
-.kb-blog-post code {
-  font-size: var(--text-blog-post-code);
-  line-height: 20px;
-}
-
-.kb-blog-post pre code {
+.kb-blog-post code:not(pre code) {
   font-size: var(--text-blog-post-code);
   line-height: 20px;
 }
