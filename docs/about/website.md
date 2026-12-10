@@ -1,6 +1,6 @@
 ---
 title: 关于网站
-description: Kosmigen 的建站缘起、栏目入口、内容许可和反馈方式
+description: 一个人只拥有此生此世是不够的，他还应该拥有诗意的世界。
 icon: lucide/layout-dashboard
 ---
 

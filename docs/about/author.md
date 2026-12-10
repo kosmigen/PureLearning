@@ -1,7 +1,7 @@
 ---
 title: 关于作者
 icon: lucide/user-star
-description: kosmigen 的个人介绍
+description: kosmigen . 我们居住的这个世界，总是与另一个世界为邻。
 hide_h1: true
 ---
 
