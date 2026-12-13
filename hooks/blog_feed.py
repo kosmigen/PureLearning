@@ -146,7 +146,8 @@ def on_env(env, *, config, files):
         for category in post.config.categories:
             SubElement(item, "category").text = category
 
-    files.append(File.generated(
-        config, _FEED_PATH, content=tostring(rss, encoding="utf-8", xml_declaration=True),
-    ))
+    # Existing readers may still poll the original subscription URL.
+    content = tostring(rss, encoding="utf-8", xml_declaration=True)
+    for path in (_FEED_PATH, "feed_rss_created.xml"):
+        files.append(File.generated(config, path, content=content))
     env.globals["blog_feed_path"] = _FEED_PATH
