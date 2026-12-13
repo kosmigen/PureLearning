@@ -88,6 +88,10 @@ pre {
   line-height: 1.8;
 }
 
+.md-typeset img[src*="/images/responsive/"][width][height] {
+  height: auto;
+}
+
 .md-typeset figure:not(.kb-home-portrait):has(> figcaption) {
   font: inherit;
 }

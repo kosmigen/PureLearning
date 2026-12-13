@@ -50,5 +50,15 @@
   {% endif %}
 </div>
 {% if page.meta.get("image") %}
-  <p class="kb-blog-post-cover"><img src="{{ page.meta.image | url | e }}" alt="{{ (page.meta.get('image_alt') or '') | e }}" loading="lazy" decoding="async"></p>
+  {% set cover = page.meta.get("cover_sizes") %}
+  <p class="kb-blog-post-cover">
+    {% if cover %}
+      <picture>
+        <source media="(max-width: 768px)" srcset="{{ cover[800].url | url | e }}">
+        <img src="{{ cover[1440].url | url | e }}" width="{{ cover[1440].width }}" height="{{ cover[1440].height }}" alt="{{ (page.meta.get('image_alt') or '') | e }}" decoding="async">
+      </picture>
+    {% else %}
+      <img src="{{ page.meta.image | url | e }}" alt="{{ (page.meta.get('image_alt') or '') | e }}" decoding="async">
+    {% endif %}
+  </p>
 {% endif %}

@@ -22,12 +22,13 @@
   <div class="kb-blog-entry__main">
     <div class="kb-blog-entry__body">
       <div class="md-post__content md-typeset kb-blog-entry__content">
-        {{ post.content | scope_excerpt_ids(post.url) }}
+        {{ post.content | scope_excerpt_ids(post.url) | responsive_images(page.url) }}
       </div>
 
       {% if image %}
         <a class="kb-blog-entry__cover" href="{{ post.url | url }}" aria-label="阅读全文：{{ post.post.title | e }}">
-          <img src="{{ image | url | e }}" alt="{{ (post.meta.get('image_alt') or '') | e }}" width="640" height="480" loading="lazy" decoding="async">
+          {% set preview = post.meta.get("cover_sizes", {}).get(640) %}
+          <img src="{{ (preview.url if preview else image) | url | e }}" alt="{{ (post.meta.get('image_alt') or '') | e }}" width="640" height="480" loading="lazy" decoding="async">
         </a>
       {% endif %}
     </div>
