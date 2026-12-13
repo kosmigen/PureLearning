@@ -51,3 +51,6 @@
 {% include "partials/source-file.html" %}
 {% include "partials/feedback.html" %}
 {% include "partials/comments.html" %}
+{% if is_blog_post or page.file.src_uri.startswith("notes/") %}
+  {% include "partials/reader.html" %}
+{% endif %}

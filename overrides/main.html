@@ -59,6 +59,9 @@
     {% elif page.url.startswith("blog/") %}
       {% set styles = ["blog"] %}
     {% endif %}
+    {% if page.meta.template == "blog-post.html" or page.file.src_uri.startswith("notes/") %}
+      {% set styles = styles + ["reader"] %}
+    {% endif %}
     {% for style in styles %}
       <link rel="stylesheet" href="{{ ('assets/stylesheets/' ~ style ~ '.css') | url }}">
     {% endfor %}

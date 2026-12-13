@@ -1,0 +1,40 @@
+{# Inert until the reader module mounts outside the article's typography. #}
+<template data-reader>
+  <div class="kb-progress" role="progressbar" aria-label="阅读进度" aria-valuenow="0" hidden></div>
+  <div class="kb-resume" hidden data-nosnippet>
+    <button type="button" data-continue>
+      {% include ".icons/lucide/bookmark.svg" %}
+      继续阅读 <span></span>
+    </button>
+    <button type="button" data-dismiss aria-label="清除阅读位置" title="清除阅读位置">
+      {% include ".icons/lucide/x.svg" %}
+    </button>
+  </div>
+  <dialog class="kb-viewer" aria-label="图片浏览" data-nosnippet>
+    <div class="kb-viewer__header">
+      <span aria-live="polite" data-counter></span>
+      <button type="button" data-close aria-label="关闭图片" title="关闭 (Esc)" autofocus>
+        {% include ".icons/lucide/x.svg" %}
+      </button>
+    </div>
+    <div class="kb-viewer__stage"></div>
+    <div class="kb-viewer__footer">
+      <div class="kb-viewer__caption" aria-live="polite"></div>
+      <div class="kb-viewer__tools">
+        <button type="button" data-previous aria-label="上一张" title="上一张 (←)">
+          {% include ".icons/lucide/chevron-left.svg" %}
+        </button>
+        <button type="button" data-out aria-label="缩小" title="缩小 (-)">
+          {% include ".icons/lucide/minus.svg" %}
+        </button>
+        <button type="button" data-reset aria-label="恢复初始大小" title="恢复初始大小 (0)">100%</button>
+        <button type="button" data-in aria-label="放大" title="放大 (+)">
+          {% include ".icons/lucide/plus.svg" %}
+        </button>
+        <button type="button" data-next aria-label="下一张" title="下一张 (→)">
+          {% include ".icons/lucide/chevron-right.svg" %}
+        </button>
+      </div>
+    </div>
+  </dialog>
+</template>

@@ -1,4 +1,5 @@
 const features = [
+  ["template[data-reader]", () => import("./reader.mjs")],
   [".kb-home", () => import("./home-animation.mjs")],
   ["[data-home-grainient]", () => import("./home-grainient.mjs")],
   [".kb-projects", () => import("./projects.mjs")],
