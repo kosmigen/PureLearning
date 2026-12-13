@@ -4,7 +4,8 @@
   {%- if not file.page.is_link and file.page.canonical_url %}
   <url>
     <loc>{{ file.page.canonical_url | e }}</loc>
-    {%- if file.page.update_date %}<lastmod>{{ file.page.update_date }}</lastmod>{% endif %}
+    {%- set lastmod = (sitemap_dates | default({})).get(file.src_uri) %}
+    {%- if lastmod %}<lastmod>{{ lastmod }}</lastmod>{% endif %}
   </url>
   {%- endif %}
 {%- endfor %}

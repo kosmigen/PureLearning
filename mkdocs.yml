@@ -98,6 +98,7 @@ hooks:
   - hooks/blog_thumbnails.py
   - hooks/about_word_count.py
   - hooks/site_output.py
+  - hooks/sitemap.py
   - hooks/project_cards.py
   - hooks/now_snapshots.py
   - hooks/navigation_icons.py
