@@ -66,6 +66,10 @@ plugins:
       lang:
         - zh
         - en
+      fields:
+        title: { boost: 3000 }
+        text: { boost: 1 }
+        tags: { boost: 100 }
   - awesome-nav
   - mkdocs-video:
       css_style: {}

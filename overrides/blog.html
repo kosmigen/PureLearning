@@ -1,14 +1,14 @@
 {% extends "main.html" %}
 
 {% block container %}
-  {% set show_intro = not page.meta.hide_blog_intro and (page.meta.description or page.content | trim) %}
+  {% set show_intro = not page.meta.hide_blog_intro and (blog_intro_description or page.content | trim) %}
   {% set first_heading = page.toc | first %}
   <div class="md-content" data-md-component="content">
     <div class="md-content__inner kb-blog-index">
       {% if show_intro %}
         <header class="md-typeset kb-blog-index__intro">
-          {% if page.meta.description %}
-            <p>{{ page.meta.description }}</p>
+          {% if blog_intro_description %}
+            <p>{{ blog_intro_description | e }}</p>
           {% endif %}
           {{ page.content }}
         </header>

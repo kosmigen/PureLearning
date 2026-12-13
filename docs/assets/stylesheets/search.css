@@ -55,10 +55,46 @@
 .kb-search-shortcut__mac,
 .kb-platform-mac .kb-search-shortcut__ctrl { display: none; }
 .kb-platform-mac .kb-search-shortcut__mac { display: inline; }
+/* A filtered header otherwise confines Material's fixed search panel to 48px. */
+[data-md-toggle="search"]:checked ~ .kb-site-header {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--color-paper);
+}
 [data-md-toggle="search"]:checked ~ .kb-site-header .md-search__form {
   border-radius: .4rem .4rem 0 0;
 }
 .md-search__scrollwrap {
   border-radius: 0 0 .4rem .4rem;
   background: var(--color-paper);
+}
+
+.kb-search-scopes:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 1.15rem;
+  padding-inline: .9rem;
+  border-bottom: 1px solid var(--color-rule);
+  background: var(--color-paper);
+}
+
+.kb-search-scopes button {
+  padding: .55rem .1rem;
+  border-bottom: 2px solid transparent;
+  color: var(--color-muted);
+  font: 500 14px/1.5 var(--font-body);
+  cursor: pointer;
+}
+
+.kb-search-scopes button[aria-pressed="true"] {
+  color: var(--color-accent-strong);
+  border-bottom-color: currentcolor;
+}
+
+.kb-search-scopes button:hover { color: var(--color-accent-strong); }
+.kb-search-scopes button:focus-visible { outline: 2px solid var(--color-focus); }
+
+.md-search-result__article .md-tags .md-tag:first-child {
+  color: var(--color-accent-strong);
+  background: var(--color-accent-soft);
 }

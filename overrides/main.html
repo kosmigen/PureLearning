@@ -1,8 +1,52 @@
 {% extends "base.html" %}
 
+{% block config %}
+  {{ super() }}
+  {# Configure the worker before Material starts. Each tab controls only its own results. #}
+  {% if page %}
+    <script>
+      (() => {
+        const scopes = document.querySelector(".kb-search-scopes");
+        if (!scopes || !window.BroadcastChannel) return;
+        const node = document.getElementById("__config");
+        const config = JSON.parse(node.textContent);
+        const engine = config.search.split("/").pop();
+        if (!/^search\.[\da-f]+\.min\.js$/.test(engine)) return;
+        scopes.dataset.channel = "search-" + crypto.getRandomValues(new Uint32Array(3)).join("-");
+        config.search = config.search.replace(engine, "scoped.js?engine=" + engine + "#" + scopes.dataset.channel);
+        node.textContent = JSON.stringify(config);
+      })();
+    </script>
+  {% endif %}
+{% endblock %}
+
+{% block htmltitle %}
+  {% if search_title %}
+    <title>{{ search_title | e }} - {{ config.site_name | e }}</title>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock %}
+
 {% block extrahead %}
   {{ super() }}
   {% if page %}
+    {% if share_image %}
+      {% set share_title = config.site_name if page.is_homepage else (search_title or page.meta.title or page.title) %}
+      {% set is_article = page.meta.template == "blog-post.html" or page.file.src_uri.startswith("notes/") %}
+      <meta property="og:site_name" content="{{ config.site_name | e }}">
+      <meta property="og:locale" content="zh_CN">
+      <meta property="og:type" content="{{ 'article' if is_article else 'website' }}">
+      <meta property="og:title" content="{{ share_title | striptags | e }}">
+      <meta property="og:description" content="{{ page.meta.description | e }}">
+      <meta property="og:url" content="{{ page.canonical_url | e }}">
+      <meta property="og:image" content="{{ share_image | e }}">
+      <meta property="og:image:alt" content="{{ (page.meta.image_alt or share_title) | e }}">
+      <meta name="twitter:card" content="summary_large_image">
+      <meta name="twitter:title" content="{{ share_title | striptags | e }}">
+      <meta name="twitter:description" content="{{ page.meta.description | e }}">
+      <meta name="twitter:image" content="{{ share_image | e }}">
+    {% endif %}
     {% set styles = [] %}
     {% if page.file.src_uri == "index.md" %}
       {% set styles = ["home"] %}

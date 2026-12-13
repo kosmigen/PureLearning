@@ -70,10 +70,27 @@ def on_page_markdown(markdown, *, page, config, files):
         page.config.readtime = reading_time
 
 
+def _related_posts(page, posts):
+    """Use only published posts with at least one matching category."""
+    tags = set(page.config.categories)
+    matches = []
+    for post in posts:
+        if post.config.draft or post.url == page.url:
+            continue
+        common = tags.intersection(post.config.categories)
+        if common:
+            matches.append((post, sorted(common)))
+    matches.sort(key=lambda item: (
+        -len(item[1]), -item[0].config.date.created.timestamp(), item[0].url,
+    ))
+    return matches[:3]
+
+
 def on_page_context(context, *, page, config, nav):
     if page.meta.get("template") != "blog-post.html":
         return
 
+    context["related_posts"] = _related_posts(page, config.plugins["material/blog"].blog.posts)
     sections = []
     context["blog_post_toc"] = sections
     if page.meta.get("show_toc") is not True:

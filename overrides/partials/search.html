@@ -29,6 +29,11 @@
     </form>
     <div class="md-search__output">
       <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="kb-search-scopes" role="group" aria-label="搜索范围" hidden>
+          <button type="button" data-scope="all" aria-pressed="true" aria-keyshortcuts="Alt+1" title="全部 (Alt+1)">全部</button>
+          <button type="button" data-scope="blog" aria-pressed="false" aria-keyshortcuts="Alt+2" title="博客 (Alt+2)">博客</button>
+          <button type="button" data-scope="notes" aria-pressed="false" aria-keyshortcuts="Alt+3" title="技术文档 (Alt+3)">技术文档</button>
+        </div>
         <div class="md-search-result" data-md-component="search-result">
           <div class="md-search-result__meta">{{ lang.t("search.result.initializer") }}</div>
           <ol class="md-search-result__list" role="presentation"></ol>
