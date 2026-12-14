@@ -1,10 +1,13 @@
 """Refresh public NAV data. No trading credentials, portfolio values or remote JS execution."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from http.client import HTTPException
 import json
 from math import isfinite
 from pathlib import Path
 import re
 import sys
+from time import sleep
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import yaml
@@ -17,8 +20,27 @@ ORIGIN = "https://fund.eastmoney.com"
 
 def download(path):
     request = Request(ORIGIN + path, headers={"Referer": ORIGIN + "/", "User-Agent": "Mozilla/5.0"})
-    with urlopen(request, timeout=25) as response:
-        return response.read(16_000_000).decode("utf-8-sig")
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=7) as response:
+                return response.read(16_000_000).decode("utf-8-sig")
+        except (OSError, HTTPException) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+                if error.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+            if attempt == 2:
+                raise
+            sleep(2 ** attempt)
+
+
+def check_age(code, record, today):
+    latest = date.fromisoformat(max(record["prices"]))
+    if latest > today:
+        raise ValueError("净值日期晚于今天")
+    # Calendar days, not an assertion of missing trading sessions.
+    if (today - latest).days > 10:
+        print(f"::warning::{code} 最新净值为 {latest}，超过 10 天未更新，请核对休市及披露时间。")
 
 
 def variable(text, key):
@@ -64,21 +86,25 @@ def main():
     if codes:
         try:
             kinds = {item[0]: item[3] for item in variable(download("/js/fundcode_search.js"), "r")}
-        except (OSError, ValueError, IndexError, TypeError) as error:
+        except (OSError, HTTPException, ValueError, IndexError, TypeError) as error:
             print(f"基金分类暂不可用，沿用已有分类 ({error})", file=sys.stderr)
     failures = []
     for code, anchor in codes.items():
         try:
-            fresh[code] = update(code, download(f"/pingzhongdata/{code}.js"),
-                                 old.get(code, {}), kinds.get(code), anchor, plan=code in plans)
-            print(code, max(fresh[code]["prices"]))
-        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+            record = update(code, download(f"/pingzhongdata/{code}.js"),
+                            old.get(code, {}), kinds.get(code), anchor, plan=code in plans)
+            check_age(code, record, datetime.now(CHINA).date())
+            fresh[code] = record
+            print(code, max(record["prices"]))
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, OverflowError) as error:
             failures.append(code)
             print(f"{code} 沿用上次数据 ({error})", file=sys.stderr)
             if code in old:
                 fresh[code] = old[code]
     CACHE.parent.mkdir(exist_ok=True)
-    CACHE.write_text(json.dumps(fresh, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    temporary = CACHE.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(fresh, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    temporary.replace(CACHE)
     if failures:
         sys.exit("未更新 " + ", ".join(failures))
 
