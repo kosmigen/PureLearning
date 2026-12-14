@@ -1,0 +1,140 @@
+name: Site quality
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: [data/funds.json]
+  workflow_dispatch:
+  schedule:
+    - cron: '37 2 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/cache/restore@v4
+        with:
+          path: .cache/responsive-images
+          key: webp-v1-${{ hashFiles('hooks/blog_thumbnails.py', 'requirements.txt') }}-${{ hashFiles('docs/**/*.md', 'docs/assets/images/**') }}
+          restore-keys: |
+            webp-v1-${{ hashFiles('hooks/blog_thumbnails.py', 'requirements.txt') }}-
+      - name: Build the main site
+        run: |
+          python -m pip install -r requirements.txt
+          npm ci --ignore-scripts
+          mkdocs build --strict
+          python scripts/check_site.py site https://kosmigen.com/
+          mkdir -p reports
+      - name: Install isolated browser checks
+        run: |
+          npm install --prefix "$RUNNER_TEMP/checks" --ignore-scripts --no-audit --no-fund playwright-core@1.55.1 @lhci/cli@0.15.1
+          echo "NODE_PATH=$RUNNER_TEMP/checks/node_modules" >> "$GITHUB_ENV"
+          echo "CHROME_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Restore previous screenshots
+        uses: actions/cache/restore@v4
+        with:
+          path: reports/current
+          key: views-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: views-v1-
+      - name: Check navigation, search and personal pages
+        run: |
+          if [ -d reports/current ]; then mv reports/current reports/previous; fi
+          python -m http.server 8833 --bind 127.0.0.1 --directory site > "$RUNNER_TEMP/site.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --fail --retry 5 --retry-connrefused -sS http://127.0.0.1:8833/ -o /dev/null
+          node scripts/browser_checks.cjs
+          python scripts/compare_screenshots.py
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && success()
+        with:
+          path: reports/current
+          key: views-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Lighthouse CI
+        if: "!cancelled() && env.CHROME_PATH != ''"
+        run: '"$RUNNER_TEMP/checks/node_modules/.bin/lhci" autorun --config=lighthouserc.json'
+      - name: Save checks locally in Actions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-quality
+          path: reports/
+          retention-days: 14
+
+  maintenance:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check external links and image sources
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: >-
+            --no-progress --exclude-all-private --scheme https --scheme http
+            --max-concurrency 4 --max-retries 1 --timeout 15
+            'docs/**/*.md' 'overrides/**/*.html'
+          fail: true
+      - name: Check JavaScript dependencies
+        if: "!cancelled()"
+        run: npm audit --audit-level=high
+      - name: Check Python dependencies
+        if: "!cancelled()"
+        run: |
+          python -m pip install pip-audit
+          pip-audit -r requirements.txt
+
+  indexing:
+    if: >-
+      github.event_name != 'push' && github.ref == 'refs/heads/main' &&
+      vars.GSC_PROPERTY != '' && vars.GSC_PROVIDER != '' && vars.GSC_ACCOUNT != ''
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: google
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GSC_PROVIDER }}
+          service_account: ${{ vars.GSC_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/webmasters.readonly
+          create_credentials_file: false
+      - name: Check public URLs in Search Console
+        env:
+          GSC_PROPERTY: ${{ vars.GSC_PROPERTY }}
+          GSC_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
+          SITE_ORIGIN: https://kosmigen.com/
+        run: python3 scripts/check_indexing.py

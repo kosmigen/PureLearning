@@ -13,6 +13,7 @@ class Page(HTMLParser):
         self.base = ""
         self.ids = Counter()
         self.links = []
+        self.missing_alt = []
         self.feed(html)
 
     def handle_starttag(self, tag, attributes):
@@ -20,6 +21,13 @@ class Page(HTMLParser):
         line, _ = self.getpos()
         if element_id := attrs.get("id"):
             self.ids[element_id] += 1
+        if tag == "img" and attrs.get("alt") is None:
+            self.missing_alt.append(line)
+        if tag in {"img", "source"} and (srcset := attrs.get("srcset")):
+            if "data:" not in srcset:
+                for candidate in srcset.split(","):
+                    if candidate.strip():
+                        self.links.append((tag, candidate.split()[0], line))
         if tag == "base":
             self.base = attrs.get("href", "")
         if tag in {"a", "link", "img", "iframe", "script", "source", "video", "audio"}:
@@ -39,6 +47,8 @@ def check_site(site, base_url):
         page_path = quote(relative.removesuffix("index.html"))
         page_url = urljoin(base_url, page_path)
         effective_base = urljoin(page_url, page.base)
+        for line in page.missing_alt:
+            yield f"{relative}:{line}: image needs an alt attribute (empty for decoration)"
         for element_id, count in page.ids.items():
             if count > 1:
                 yield f"{relative}: duplicate id {element_id!r} appears {count} times"
