@@ -48,6 +48,9 @@
 {% block extrahead %}
   {{ super() }}
   {% if page %}
+    {% if structured_data %}
+      <script type="application/ld+json">{{ structured_data | tojson }}</script>
+    {% endif %}
     {% if share_image %}
       {% set share_title = config.site_name if page.is_homepage else (search_title or page.meta.title or page.title) %}
       {% set is_article = page.meta.template == "blog-post.html" or page.file.src_uri.startswith("notes/") %}
