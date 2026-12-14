@@ -86,5 +86,10 @@
     }
     render();
   };
-  importScripts("./" + engine);
+  // The first message is SETUP. Load Lunr only once it has data to index.
+  self.addEventListener("message", event => {
+    event.stopImmediatePropagation();
+    importScripts("./" + engine);
+    self.dispatchEvent(new MessageEvent("message", { data: event.data }));
+  }, { once: true, capture: true });
 })();

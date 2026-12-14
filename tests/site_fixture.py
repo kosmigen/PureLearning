@@ -3,6 +3,7 @@
 import atexit
 from functools import lru_cache
 import os
+import re
 from pathlib import Path
 import tempfile
 
@@ -23,3 +24,8 @@ def built_site():
     if not existing_site:
         build(config)
     return Path(config.site_dir), config
+
+
+def asset_paths(html):
+    """Normalize content hashes when checking which page owns a style."""
+    return re.sub(r"(?<=/)v-[0-9a-f]{20}-", "", html)

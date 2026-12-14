@@ -107,6 +107,7 @@ hooks:
   - hooks/diagrams.py
   - hooks/site_components.py
   - hooks/personal.py
+  - hooks/performance.py
 
 markdown_extensions:
   - abbr

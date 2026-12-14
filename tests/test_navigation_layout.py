@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from urllib.parse import urljoin
 
-from site_fixture import built_site
+from site_fixture import asset_paths, built_site
 
 
 class PageNavigation(HTMLParser):
@@ -189,7 +189,7 @@ class NavigationLayoutTests(unittest.TestCase):
         for path, expected in stylesheet_groups.items():
             with self.subTest(page=path):
                 page = PageNavigation((self.site / path).read_text())
-                self.assertEqual({Path(href).stem for href in page.stylesheets} & feature_styles,
+                self.assertEqual({Path(asset_paths(href)).stem for href in page.stylesheets} & feature_styles,
                                  expected)
 
     def test_only_the_error_template_outputs_a_404_page(self):

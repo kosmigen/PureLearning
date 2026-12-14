@@ -11,7 +11,7 @@ from jinja2 import Environment, FileSystemLoader
 from mkdocs.exceptions import ConfigurationError
 
 from hooks.personal import _finance, _movies
-from site_fixture import built_site
+from site_fixture import asset_paths, built_site
 
 
 class PersonalPagesTest(unittest.TestCase):
@@ -23,7 +23,7 @@ class PersonalPagesTest(unittest.TestCase):
         self.assertFalse((about / "footprints/index.html").exists())
         for section in ("reading", "movies", "finance"):
             self.assertIn(f'href="../{section}/"', author)
-            page = (about / section / "index.html").read_text()
+            page = asset_paths((about / section / "index.html").read_text())
             self.assertIn("assets/stylesheets/personal.css", page)
             self.assertEqual("assets/funds.css" in page, section == "finance")
             self.assertNotIn("示例基金 A", page)

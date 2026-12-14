@@ -2,7 +2,7 @@
 
 import unittest
 
-from site_fixture import built_site
+from site_fixture import asset_paths, built_site
 
 
 class ReaderTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class ReaderTests(unittest.TestCase):
             article = path.startswith("notes/") or '<div class="kb-blog-post">' in html
             with self.subTest(path=path):
                 self.assertEqual(html.count("<template data-reader>"), int(article))
-                self.assertEqual(html.count("assets/stylesheets/reader.css"), int(article))
+                self.assertEqual(asset_paths(html).count("assets/stylesheets/reader.css"), int(article))
                 self.assertEqual(html.count('class="kb-viewer"'), int(article))
 
     def test_feed_excludes_reader_controls(self):

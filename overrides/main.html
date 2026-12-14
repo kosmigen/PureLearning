@@ -6,6 +6,23 @@
   {% if page %}
     <script>
       (() => {
+        // Both the worker and result highlighting subscribe to the same index.
+        window.kbSearchReady = new Promise(resolve => {
+          const toggle = document.getElementById("__search");
+          const input = document.querySelector('[data-md-component="search-query"]');
+          const shared = () => /[?&](q|h)=./.test(location.search);
+          if (!toggle || toggle.checked || shared() || document.activeElement === input) return resolve();
+          const events = new AbortController();
+          const start = () => { events.abort(); resolve(); };
+          const options = { signal: events.signal };
+          input?.addEventListener("focus", start, options);
+          toggle.addEventListener("change", () => { if (toggle.checked) start(); }, options);
+          window.addEventListener("popstate", () => { if (shared()) start(); }, options);
+          document.addEventListener("click", event => {
+            const link = event.target.closest("a[href]");
+            if (link && /[?&](q|h)=./.test(link.search)) start();
+          }, options);
+        });
         const scopes = document.querySelector(".kb-search-scopes");
         if (!scopes || !window.BroadcastChannel) return;
         const node = document.getElementById("__config");

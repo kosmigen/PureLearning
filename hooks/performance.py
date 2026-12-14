@@ -1,0 +1,133 @@
+"""Publish cacheable assets without changing MkDocs source paths or article markup."""
+from hashlib import blake2s
+import json
+from pathlib import Path
+from urllib.parse import urlsplit
+import re
+import subprocess
+
+from mkdocs.exceptions import ConfigurationError
+from mkdocs.plugins import event_priority
+
+
+def _lazy_search(script):
+    # Material 9.7.7 subscribes twice (worker + highlight). Gate the shared,
+    # replayable Observable, not XMLHttpRequest or the worker's message protocol.
+    # Fail on incompatible upstream changes rather than ship a broken search.
+    source = 'ze(new URL("search/search_index.json",Or.base))'
+    if script.count(source) != 1:
+        raise ConfigurationError("Material 搜索入口已变化，请检查延迟加载和搜索高亮。")
+    deferred = """(source=>new source.constructor(observer=>{
+      Promise.resolve(window.kbSearchReady).then(()=>{
+        if (!observer.closed) source.subscribe(observer)
+      })
+    }))"""
+    return script.replace(source, f"{deferred}({source})")
+
+
+def _styles(root, assets):
+    styles = assets / "stylesheets"
+    entries = [p for p in styles.glob("*.css") if not p.name.startswith("v-") and ".min." not in p.name]
+    if not entries:
+        return
+    # Keep the cascade, whitespace inside strings and existing external URL paths.
+    subprocess.run([
+        "node", "node_modules/esbuild/bin/esbuild", *entries, "--bundle",
+        "--external:*.woff2", "--external:*.svg", "--external:*.webp",
+        "--minify-whitespace", "--legal-comments=inline", "--log-level=warning",
+        "--allow-overwrite", f"--outdir={styles}",
+    ], cwd=root, check=True)
+
+
+def _publish(assets):
+    versions = {}
+
+    def version(path, content):
+        digest = blake2s(content, digest_size=10).hexdigest()
+        target = path.with_name(f"v-{digest}-{path.name}")
+        target.write_bytes(content)
+        versions[path] = target.name
+
+    for font in (assets / "fonts").rglob("*.woff2"):
+        if not font.name.startswith("v-"):
+            version(font, font.read_bytes())
+    for folder in (assets, assets / "stylesheets"):
+        for css in folder.glob("*.css"):
+            if css.name.startswith(("v-", "chunk-")) or ".min." in css.name:
+                continue
+            def font_url(match):
+                path = Path(match[1])
+                name = versions.get((folder / path).resolve())
+                return str(path.with_name(name)) if name else match[1]
+            text = re.sub(r'([\w./-]+[.]woff2)', font_url, css.read_text())
+            version(css, text.encode())
+
+    scripts = assets / "javascripts"
+    for bundle in scripts.glob("bundle.*.min.js"):
+        version(bundle, _lazy_search(bundle.read_text()).encode())
+    # Process dependencies before their importers. The esbuild chunks already
+    # carry a content hash. Preserve the directory for import.meta.url.
+    math = scripts / "vendor/mathjax/tex-svg.js"
+    if math.exists():
+        version(math, math.read_bytes())
+
+    visiting = set()
+
+    def module(path):
+        if path in visiting:
+            raise ConfigurationError(f"资源版本依赖形成循环，请检查 {path.name}")
+        visiting.add(path)
+        def rewrite(match):
+            dep = (path.parent / match[1]).resolve()
+            if dep not in versions and (
+                (dep.parent == scripts and dep.suffix == ".mjs")
+                or (dep.parent == assets and dep.suffix == ".js" and not dep.name.startswith("chunk-"))
+            ):
+                module(dep)
+            if dep not in versions:
+                return match[0]
+            return match[1].removesuffix(dep.name) + versions[dep]
+        text = re.sub(r"""(?<=["'])([.]{1,2}/[\w./-]+[.](?:m?js|css))(?=["'])""", rewrite, path.read_text())
+        version(path, text.encode())
+        visiting.remove(path)
+
+    for script in scripts.glob("*.mjs"):
+        if not script.name.startswith("v-") and script not in versions:
+            module(script)
+    return {path.relative_to(assets).as_posix(): name for path, name in versions.items()}
+
+
+@event_priority(-200)
+def on_post_build(*, config):
+    site = Path(config.site_dir).resolve()
+    assets = site / "assets"
+    if not (assets / "javascripts/page-features.mjs").is_file():
+        return
+    _styles(Path(config.config_file_path).parent, assets)
+    manifest = _publish(assets)
+    # Do not touch code samples, article text, feeds or third-party domains.
+    prefix = re.escape(urlsplit(config.site_url or "/").path)
+    pattern = re.compile(
+        r'(<(?:link rel="stylesheet" href|script src)="(?:[./]*|' + prefix + r')assets/)([\w./-]+)"'
+    )
+
+    def replace(match):
+        path = match[2]
+        if path not in manifest:
+            return match[0]
+        return match[1] + str(Path(path).with_name(manifest[path])) + '"'
+
+    for page in site.rglob("*.html"):
+        text = page.read_text()
+        if 'data-md-component="container"' in text:
+            page.write_text(pattern.sub(replace, text))
+    index = site / "search/search_index.json"
+    if index.is_file():
+        index.write_text(json.dumps(json.loads(index.read_text()), ensure_ascii=False, separators=(",", ":")))
+
+
+def on_env(env, *, config, files):
+    # Only trim whitespace between navigation elements. Preserve <pre>, inline
+    # prose spacing, script contents and intentionally hard-wrapped Markdown.
+    env.filters["compact_navigation"] = lambda s: re.sub(r">\s+<", "><", s)
+    return env
