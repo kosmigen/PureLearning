@@ -2,4 +2,7 @@ icon: lucide/users
 
 nav:
   - 关于作者: author.md
+  - 书架: reading.md
+  - 观影: movies.md
+  - 理财: finance.md
   - 关于网站: website.md

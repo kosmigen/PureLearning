@@ -53,6 +53,9 @@ def on_files(files, *, config):
                 [
                     "node", "node_modules/esbuild/bin/esbuild",
                     "bookshelf=frontend/bookshelf/Bookshelf.jsx",
+                    "personal=frontend/personal/index.jsx",
+                    "funds=frontend/personal/Finance.jsx",
+                    "reading=frontend/bookshelf/FlipCard.css",
                     "skills-wall=frontend/skills/SkillsWall.jsx",
                     *entries,
                     "--bundle", "--splitting", "--minify", "--format=esm", "--jsx=automatic",
@@ -69,6 +72,9 @@ def on_files(files, *, config):
         except subprocess.CalledProcessError as error:
             raise ConfigurationError(f"页面组件构建失败。请确认已运行 npm ci --ignore-scripts。\n{error.stderr}") from error
         for asset in Path(destination).iterdir():
+            # The parent CSS includes every lazy import. Each section loads its own CSS.
+            if asset.name == "personal.css":
+                continue
             files.append(File.generated(config, f"assets/{asset.name}", content=asset.read_bytes()))
     licenses = {
         "react": "LICENSE",

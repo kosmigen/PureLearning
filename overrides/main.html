@@ -52,6 +52,13 @@
       {% set styles = ["home"] %}
     {% elif page.file.src_uri == "about/author.md" %}
       {% set styles = ["bending-marquee", "hometown-globe", "author-skills"] %}
+    {% elif page.meta.personal_section %}
+      {% if page.meta.personal_section == "reading" %}
+        <link rel="stylesheet" href="{{ 'assets/reading.css' | url }}">
+      {% elif page.meta.personal_section == "finance" %}
+        <link rel="stylesheet" href="{{ 'assets/funds.css' | url }}">
+      {% endif %}
+      {% set styles = ["personal"] %}
     {% elif page.meta.template == "projects.html" %}
       {% set styles = ["projects"] %}
     {% elif page.meta.template in ["now.html", "now-archive.html"] %}

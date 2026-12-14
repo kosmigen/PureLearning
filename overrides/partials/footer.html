@@ -7,6 +7,7 @@
         <div class="kb-footer__emblem" aria-hidden="true"></div>
       </section>
 
+      {% if not (page and page.meta.personal_section) %}
       <section class="kb-footer__recent" aria-labelledby="footer-recent">
         <h2 id="footer-recent" lang="en">Recent Posts</h2>
         <div class="kb-footer__posts">
@@ -30,6 +31,7 @@
         </div>
       </section>
 
+      {% endif %}
       <nav class="kb-footer__navigation" aria-labelledby="footer-navigation" lang="en">
         <h2 id="footer-navigation">Quick Links</h2>
         <ul>

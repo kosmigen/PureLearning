@@ -12,6 +12,8 @@ copyright: Copyright &copy; 2026 kosmigen
 watch:
   - overrides
   - frontend/bookshelf
+  - frontend/personal
+  - data/funds.json
   - frontend/skills
   - frontend/grainient
 
@@ -104,6 +106,7 @@ hooks:
   - hooks/navigation_icons.py
   - hooks/diagrams.py
   - hooks/site_components.py
+  - hooks/personal.py
 
 markdown_extensions:
   - abbr

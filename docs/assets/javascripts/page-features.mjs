@@ -8,6 +8,7 @@ const features = [
   [".kb-bend-marquee", () => import("./bending-marquee.mjs")],
   ["[data-kb-globe]", () => import("./hometown-globe.mjs")],
   ["[data-bookshelf]", () => import("./bookshelf.mjs")],
+  ["[data-collection]", () => import("../personal.js")],
   ["[data-skills]", () => import("./author-skills.mjs")],
   ["[data-site-word-count]", () => import("./site-word-count.mjs")],
   [".arithmatex", () => import("./math.mjs")],

@@ -1,0 +1,57 @@
+{# Searchable content before React mounts. Images pass through the site's WebP hook. #}
+{% if section == "reading" %}
+  {# Old year links must land above the filters, even before React mounts. #}
+  {% for year in records | map(attribute="year") | unique %}<span id="{{ year }}" aria-hidden="true"></span>{% endfor %}
+{% endif %}
+<section class="kc" data-collection="{{ section }}"{% if description %} data-description="{{ description | forceescape }}"{% endif %} data-records="{{ payload | forceescape }}">
+  <h1>{{ title | e }}</h1>
+  {% if description %}<p class="kc-lead">{{ description | e }}</p>{% endif %}
+  {% if section == "finance" %}
+    {% if not records.investments and records.monthly is not none %}
+      <p>每月计划投入 ¥{{ "{:,.2f}".format(records.monthly) }}{% if records.targets %} · {{ records.targets | join(" / ") | e }}{% endif %}</p>
+    {% endif %}
+    {% if records.holdings or records.investments %}
+      <h2>基金持仓{% if records.as_of %} · {{ records.as_of }}{% endif %}</h2>
+      {% if records.history %}<p>市值估算 · {{ records.history[-1].date }}</p>{% endif %}
+      {% if records.funds_total is not none %}<strong>¥{{ "{:,.2f}".format(records.funds_total) }}</strong>{% endif %}
+      {% for fund in records.holdings + records.investments %}
+        <p>{{ fund.name | e }} {{ fund.code | default("") | e }} {{ fund.type | default("") | e }}
+        {% if fund.daily is defined %} {% if fund.manual %}手动定投 · 每交易日{% else %}模拟定投 · 每净值日{% endif %} ¥{{ "{:,.2f}".format(fund.daily) }}{% endif %}
+        {% if fund.value is defined %}　¥{{ "{:,.2f}".format(fund.value) }}{% endif %}
+        {% if fund.weight is defined %}　占比 {{ fund.weight }}%{% endif %}
+        {% if fund.nav is defined %}　单位净值 {{ fund.nav }} {{ fund.nav_date | default("") }}{% endif %}
+        {% if fund.shares is defined %}　{% if fund.estimated %}估算{% endif %}份额 {{ "%.2f"|format(fund.shares) }}{% endif %}
+        {% if fund.cost is defined %}　成本 ¥{{ "{:,.2f}".format(fund.cost) }}{% endif %}
+        {% if fund.profit is defined %}　持有收益 ¥{{ "{:+,.2f}".format(fund.profit) }}{% endif %}
+        {% if fund.rate is defined %}　收益率 {{ fund.rate }}%{% endif %}
+        </p>
+      {% endfor %}
+    {% endif %}
+    {% if records.balances %}
+      <h2>收盘总资产</h2>
+      <strong>¥{{ "{:,.2f}".format(records.balances[0].total) }}</strong>
+      <table>
+        <thead><tr><th>日期</th><th>总资产（元）</th><th>较上次（元）</th></tr></thead>
+        <tbody>
+          {% for row in records.balances %}
+          <tr><td>{{ row.date }}</td><td>{{ "{:,.2f}".format(row.total) }}</td><td>{{ "{:+,.2f}".format(row.change) if row.change is defined else "—" }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+  {% else %}
+    {% if section == "reading" %}<p>共读过 {{ records | length }} 本书</p>{% endif %}
+    <div class="kc-fallback">
+    {% for row in records %}
+      {% if section == "reading" and loop.changed(row.year) %}<h2>{{ row.year }} 年</h2>{% endif %}
+      <div data-item>
+        {% if row.image %}<img src="{{ row.image | e }}" alt="" loading="lazy" decoding="async">{% endif %}
+        <strong>{{ row.title | e }}</strong>
+        {% if section == "reading" %}{{ row.author | default("") | e }}{% endif %}
+        {% if section == "movies" %}{{ row.date }} · {{ row.kind | e }}{% if row.rating is number %} · {{ row.rating }} / 10{% endif %}{% endif %}
+        {% if row.note %}<p>{{ row.note | e }}</p>{% endif %}
+      </div>
+    {% endfor %}
+    </div>
+  {% endif %}
+</section>

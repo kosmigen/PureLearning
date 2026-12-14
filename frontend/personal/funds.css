@@ -1,0 +1,806 @@
+@import "react-activity-calendar/tooltips.css";
+
+/* Quiet editorial ledger: generous negative space, soft tonal grouping, unified palette. */
+.funds {
+  --fund-series: #2f3a4a;
+  --fund-series-alt: #8d7b68;
+  --gain: #2f6f55;
+  --loss: #a64642;
+  --fund-wash: color-mix(in srgb, var(--color-ink) 3.5%, transparent);
+  --fund-hairline: color-mix(in srgb, var(--color-rule) 65%, transparent);
+  scroll-margin-top: 6rem;
+  font-size: .79rem;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-md-color-scheme="slate"] .funds {
+  --fund-series: #cbd4e3;
+  --fund-series-alt: #b5a38e;
+  --gain: #7ec2a5;
+  --loss: #de8a84;
+  --fund-wash: color-mix(in srgb, var(--color-ink) 4.5%, transparent);
+  --fund-hairline: color-mix(in srgb, var(--color-rule) 60%, transparent);
+}
+
+.funds .positive { color: var(--gain); }
+.funds .negative { color: var(--loss); }
+
+.funds .fund-between,
+.funds h2,
+.funds h3,
+.fund-key,
+.fund-item dl div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+
+/* Masthead */
+.funds .fund-masthead {
+  display: block;
+  margin-bottom: 1.55rem;
+}
+.funds .fund-masthead-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: .75rem;
+}
+.funds .fund-masthead .kc-lead {
+  margin: .45rem 0 0;
+}
+
+/* Tabs */
+.fund-workspace > [role="tabpanel"] {
+  min-width: 0;
+  container-type: inline-size;
+}
+.funds .fund-tabs {
+  margin-bottom: 2rem;
+}
+.funds .fund-tabs button {
+  min-height: 2.25rem;
+  padding-inline: .08rem;
+}
+.funds .fund-tabs button:hover {
+  background: transparent;
+}
+
+/* Typography & controls (whitespace replaces heading dividers) */
+.md-typeset .funds h2 {
+  font-size: .82rem;
+  font-weight: 560;
+  letter-spacing: .01em;
+  color: var(--color-ink);
+  margin: 0 0 1rem;
+}
+.md-typeset .funds h3 {
+  font-size: .76rem;
+  font-weight: 540;
+  letter-spacing: .01em;
+  color: var(--color-ink);
+  margin: 0 0 .85rem;
+}
+.funds h2 small,
+.funds small {
+  font-size: .67rem;
+  font-weight: 400;
+  color: var(--color-muted);
+}
+.funds button,
+.fund-calendar select {
+  font-size: .72rem;
+  color: var(--color-muted);
+  transition: color .18s var(--ease-out), background-color .18s var(--ease-out);
+}
+.funds button:hover:not(:disabled),
+.funds button[aria-pressed="true"] {
+  color: var(--color-ink);
+}
+.funds button:disabled {
+  opacity: .38;
+  cursor: default;
+}
+
+/* Minimal inline range / filter switcher */
+.fund-range {
+  display: inline-flex;
+  align-items: center;
+  gap: .15rem;
+}
+.fund-range button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: .24rem .58rem;
+  border-radius: 5px;
+  font-size: .68rem;
+  font-weight: 460;
+  min-height: 1.65rem;
+}
+.fund-range button:hover:not(:disabled) {
+  background: var(--fund-wash);
+}
+.fund-range button[aria-pressed="true"] {
+  color: var(--color-ink);
+  font-weight: 560;
+  background: var(--color-surface);
+}
+
+/* Overview Hero */
+.fund-summary {
+  padding-bottom: 1.15rem;
+}
+.fund-kicker-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-bottom: .35rem;
+}
+.fund-kicker {
+  letter-spacing: .04em;
+}
+.fund-balance,
+.fund-performance,
+.fund-return,
+.fund-axis {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+}
+.fund-balance {
+  font-size: clamp(1.9rem, 5.2cqw, 2.55rem);
+  line-height: 1.15;
+  letter-spacing: -.03em;
+  font-weight: 440;
+  margin-bottom: .5rem;
+}
+.funds .fund-balance button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.8rem;
+  height: 1.8rem;
+  border-radius: 50%;
+  color: var(--color-faint);
+}
+.funds .fund-balance button:hover {
+  background: var(--fund-wash);
+  color: var(--color-ink);
+}
+.fund-performance {
+  flex-wrap: wrap;
+  font-size: .76rem;
+  gap: .25rem .75rem;
+}
+.fund-return {
+  white-space: nowrap;
+  gap: .4rem;
+}
+.fund-performance .fund-return span + span {
+  opacity: .85;
+}
+.fund-meta-sep {
+  margin-left: .2rem;
+}
+
+/* Privacy mask */
+.fund-overview.masked .fund-number {
+  display: inline-block;
+  font-size: 0;
+}
+.fund-overview.masked .fund-number::before {
+  content: '••••';
+  font-size: .78rem;
+  letter-spacing: .12em;
+}
+.fund-overview.masked .fund-balance .fund-number::before {
+  font-size: 1.6rem;
+}
+
+/* Trend chart */
+.fund-view-switch {
+  margin-bottom: .5rem;
+}
+.fund-trend {
+  margin: 0 0 .5rem;
+}
+.fund-trend-meta {
+  min-height: 1.15rem;
+  margin-bottom: .25rem;
+}
+.fund-trend b {
+  color: var(--color-ink);
+  font-weight: 540;
+}
+.fund-axis {
+  justify-content: space-between;
+  padding: .65rem 0 0;
+}
+.fund-axis small {
+  font-size: .63rem;
+}
+.fund-axis .fund-range button {
+  font-size: .64rem;
+  padding: .18rem .52rem;
+  min-height: 1.45rem;
+}
+
+/* Overview 2-column ledger (separated by whitespace, not rules) */
+.fund-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+  gap: 2.5rem;
+  margin-top: 2.6rem;
+}
+.fund-col {
+  min-width: 0;
+}
+.fund-more {
+  display: inline-flex;
+  align-items: center;
+  gap: .18rem;
+  font-size: .68rem;
+  font-weight: 450;
+  color: var(--color-muted);
+}
+.fund-more svg {
+  width: .8rem;
+  height: .8rem;
+}
+
+/* Soft borderless account rows */
+.fund-accounts {
+  display: grid;
+  gap: .5rem;
+  margin-bottom: .65rem;
+}
+.funds .fund-account {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  gap: .65rem;
+  padding: .78rem .85rem;
+  border-radius: 7px;
+  background: var(--fund-wash);
+  font-size: .78rem;
+  line-height: 1.45;
+  color: var(--color-ink);
+}
+.funds .fund-account:hover {
+  background: var(--color-surface);
+}
+.fund-account-label {
+  font-weight: 520;
+}
+.fund-account small {
+  display: block;
+  margin-top: .15rem;
+}
+.fund-account-total {
+  font-weight: 520;
+}
+.fund-account svg {
+  color: var(--color-faint);
+  flex: none;
+  width: .85rem;
+  height: .85rem;
+}
+.fund-right {
+  margin-left: auto;
+  flex: none;
+  text-align: right;
+  min-width: 5.2rem;
+}
+.fund-right .fund-return {
+  justify-content: flex-end;
+  font-size: .66rem;
+  margin-top: .14rem;
+}
+.fund-right .positive { color: var(--gain); }
+.fund-right .negative { color: var(--loss); }
+
+/* Proportion bars (2px architectural hairlines) */
+.fund-bars {
+  display: grid;
+  gap: .15rem;
+}
+.funds .fund-top {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .34rem .6rem;
+  align-items: baseline;
+  text-align: left;
+  padding: .52rem .35rem;
+  margin-inline: -.35rem;
+  font-size: .74rem;
+  color: var(--color-ink);
+  border-radius: 5px;
+}
+button.fund-top:hover {
+  background: var(--fund-wash);
+}
+.fund-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fund-track {
+  grid-column: 1 / -1;
+  height: 2px;
+  background: var(--fund-hairline);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.fund-track span {
+  display: block;
+  height: 100%;
+  background: var(--fund-series);
+}
+
+/* Holdings toolbar & table */
+.fund-tools {
+  margin-bottom: 1.25rem;
+  gap: .75rem;
+}
+.fund-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 12rem;
+}
+.fund-search svg {
+  position: absolute;
+  left: .65rem;
+  color: var(--color-faint);
+  pointer-events: none;
+  width: .82rem;
+  height: .82rem;
+}
+.fund-tools input {
+  font: inherit;
+  font-size: .73rem;
+  background: var(--color-surface);
+  border: 0;
+  border-radius: 6px;
+  padding: .42rem .7rem .42rem 1.9rem;
+  color: var(--color-ink);
+  width: 100%;
+  transition: box-shadow .18s var(--ease-out);
+}
+.fund-tools input::placeholder {
+  color: var(--color-faint);
+}
+.fund-tools input:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--color-rule-strong);
+}
+
+.md-typeset .funds details {
+  border: 0;
+  background: none;
+  margin: 0;
+  padding: 0;
+  box-shadow: none;
+  border-radius: 0;
+  font-size: .78rem;
+  color: inherit;
+}
+.md-typeset .funds summary {
+  display: flex;
+  align-items: center;
+  gap: .8rem;
+  font-weight: 460;
+  margin: 0;
+  padding: .85rem .4rem;
+  border-radius: 6px;
+  list-style: none;
+  background: none;
+  cursor: pointer;
+  border: 0;
+  transition: background-color .16s var(--ease-out);
+}
+.md-typeset .funds summary::before,
+.md-typeset .funds summary::after,
+.md-typeset .funds summary::-webkit-details-marker {
+  display: none;
+}
+.fund-item summary > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.fund-item summary small {
+  display: block;
+  margin-top: .12rem;
+  font-size: .65rem;
+}
+.fund-item summary i {
+  width: .34rem;
+  height: .34rem;
+  margin-right: .15rem;
+  border: solid var(--color-faint);
+  border-width: 0 1px 1px 0;
+  transform: rotate(45deg);
+  transition: transform .18s var(--ease-out);
+}
+.fund-item[open] summary i {
+  transform: rotate(225deg);
+}
+.md-typeset .funds .fund-item {
+  scroll-margin-top: 6rem;
+}
+/* Subtle dividers ONLY between adjacent rows, never trailing below the list */
+.md-typeset .funds .fund-item + .fund-item {
+  border-top: 1px solid var(--fund-hairline);
+}
+.fund-list summary:hover {
+  background: var(--fund-wash);
+}
+.fund-head,
+.md-typeset .fund-table .fund-item summary {
+  display: grid;
+  grid-template-columns: minmax(0, 2.2fr) .95fr 1fr 1.1fr 1.15fr .55rem;
+  gap: .55rem;
+  text-align: right;
+  font-size: .73rem;
+  align-items: center;
+  padding: .82rem .4rem;
+}
+.fund-head {
+  padding-block: .45rem .65rem;
+  color: var(--color-faint);
+  font-size: .65rem;
+  letter-spacing: .04em;
+}
+.fund-table :is(summary, .fund-head) > span:first-child {
+  text-align: left;
+}
+.fund-table .fund-right {
+  min-width: 0;
+}
+.fund-table .fund-price .positive { color: var(--gain); }
+.fund-table .fund-price .negative { color: var(--loss); }
+.fund-empty {
+  display: block;
+  padding: 1.5rem 0;
+}
+
+/* Expanded fund detail drawer */
+.fund-drawer {
+  padding: .95rem 1rem 1.05rem;
+  margin: .15rem 0 .7rem;
+  background: var(--fund-wash);
+  border-radius: 7px;
+}
+.md-typeset .fund-item dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .5rem 2.2rem;
+  margin: 0 0 .9rem;
+  font-size: .71rem;
+}
+.md-typeset .fund-item dl:last-child {
+  margin-bottom: 0;
+}
+.md-typeset .fund-item :is(dt, dd) {
+  margin: 0;
+  font-weight: 400;
+}
+.fund-item dt {
+  color: var(--color-muted);
+}
+
+/* Daily ledger */
+.md-typeset .funds .fund-ledger summary {
+  font-size: .72rem;
+  color: var(--color-muted);
+  padding: .65rem .35rem;
+}
+.fund-ledger summary span {
+  margin-left: auto;
+}
+.fund-ledger summary span::after { content: ' ＋'; }
+.fund-ledger[open] summary span::after { content: ' －'; }
+.funds .fund-ledger {
+  overflow-x: auto;
+}
+.md-typeset .fund-ledger table:not([class]) {
+  width: 100%;
+  display: table;
+  font-size: .7rem;
+  border: 0;
+  margin: 0;
+  background: none;
+}
+.md-typeset .fund-ledger table:not([class]) :is(th, td) {
+  min-width: 0;
+  padding: .5rem .2rem;
+  text-align: end;
+  border-color: var(--fund-hairline);
+}
+.md-typeset .fund-ledger table:not([class]) :is(th, td):first-child {
+  text-align: start;
+}
+.fund-pager {
+  padding-top: .55rem;
+}
+
+/* Allocation & Gauges (no horizontal dividers — pure breathing space) */
+.fund-section > h2 {
+  margin-bottom: 1.35rem;
+}
+.fund-gauges {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.5rem;
+  margin-bottom: 2.5rem;
+}
+.fund-gauge {
+  position: relative;
+  text-align: center;
+  padding-block: .2rem;
+}
+.fund-gauge small {
+  display: block;
+  letter-spacing: .04em;
+}
+.fund-gauge svg {
+  display: block;
+  width: 78%;
+  max-width: 7.2rem;
+  margin: .6rem auto 0;
+}
+.fund-gauge b {
+  position: absolute;
+  bottom: .35rem;
+  left: 0;
+  width: 100%;
+  font-weight: 480;
+  font-size: clamp(.72rem, 2.2cqw, .96rem);
+  color: var(--color-ink);
+}
+
+.fund-breakdown {
+  display: grid;
+  grid-template-columns: minmax(0, 2.1fr) minmax(0, 1fr);
+  gap: 2.4rem;
+}
+.fund-block {
+  min-width: 0;
+}
+.fund-treemap {
+  margin-top: .25rem;
+}
+.fund-tile {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 460;
+}
+.fund-tile-rate {
+  font-family: var(--font-display);
+  font-size: 10px;
+  fill: var(--color-muted);
+}
+.fund-tile:is(:hover, :focus-visible) rect {
+  stroke: var(--color-ink);
+  stroke-width: 1.25;
+}
+
+/* Performance comparison (quiet soft-surface selectors, no underlines) */
+.fund-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin-bottom: 1.65rem;
+}
+.fund-compare-item {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  padding: .48rem .75rem;
+  border-radius: 7px;
+  background: var(--fund-wash);
+  min-width: 0;
+}
+.fund-swatch {
+  width: .5rem;
+  height: .5rem;
+  border-radius: 50%;
+  flex: none;
+  background: var(--fund-series);
+}
+.fund-swatch--alt {
+  background: var(--fund-series-alt);
+}
+.fund-compare select {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  padding: .15rem 0;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: .74rem;
+  text-overflow: ellipsis;
+}
+.fund-compare select:focus {
+  outline: none;
+}
+.fund-compare b {
+  font-size: .72rem;
+  font-weight: 500;
+  flex: none;
+}
+
+/* Earnings KPI strip (open whitespace, zero borders) */
+.fund-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+  margin-bottom: 2rem;
+}
+.fund-kpi small {
+  display: block;
+  margin-bottom: .3rem;
+  letter-spacing: .04em;
+}
+.fund-kpi b {
+  display: block;
+  font-weight: 460;
+  font-size: clamp(.95rem, 2.8cqw, 1.32rem);
+  letter-spacing: -.02em;
+}
+
+/* Shared Recharts framing */
+.fund-chart {
+  font-size: .66rem;
+}
+.fund-chart > small {
+  display: block;
+  margin-bottom: .65rem;
+}
+.fund-chart .recharts-tooltip-wrapper {
+  max-width: 90%;
+  white-space: normal;
+}
+
+/* DCA Plan (whitespace grouping instead of stacked dividers) */
+.fund-targets {
+  font-size: .78rem;
+  padding: .6rem 0;
+}
+.fund-spark {
+  width: clamp(3.2rem, 15cqw, 5.8rem);
+  height: 1.9rem;
+}
+.fund-analysis {
+  margin-top: 2.6rem;
+}
+.fund-analysis-head {
+  margin-bottom: .85rem;
+}
+.fund-key {
+  justify-content: flex-start;
+  gap: 1.25rem;
+  font-size: .7rem;
+  color: var(--color-muted);
+  margin: .25rem 0 .85rem;
+}
+.fund-key b {
+  font-weight: 520;
+  color: var(--color-ink);
+}
+.fund-key span::before {
+  content: '';
+  display: inline-block;
+  width: .9rem;
+  margin: 0 .35rem .2rem 0;
+  border-top: 1.75px solid var(--fund-series);
+}
+.fund-key span + span::before {
+  border-top: 1.25px dashed var(--color-muted);
+}
+.fund-plan-chart {
+  font-size: .7rem;
+}
+.fund-calendar {
+  margin-top: 2.2rem;
+  color: var(--color-muted);
+}
+.fund-calendar > div:first-child {
+  margin-bottom: .85rem;
+}
+.fund-calendar select {
+  background: var(--color-surface);
+  border: 0;
+  border-radius: 5px;
+  padding: .2rem .45rem;
+}
+.fund-calendar .react-activity-calendar {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+}
+
+/* Responsive container rules */
+@container (max-width: 36rem) {
+  .fund-columns,
+  .fund-breakdown,
+  .fund-compare {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.75rem;
+  }
+  .fund-search {
+    width: 100%;
+  }
+}
+
+@container (max-width: 31rem) {
+  .fund-head,
+  .md-typeset .fund-table .fund-item summary {
+    grid-template-columns: minmax(0, 1fr) auto 4.6rem .4rem;
+    gap: .35rem;
+    font-size: .68rem;
+  }
+  .fund-head > span:nth-child(2),
+  .fund-head > span:nth-child(3),
+  .fund-price,
+  .fund-units {
+    display: none;
+  }
+  .fund-gauges {
+    gap: .75rem;
+  }
+  .fund-gauge svg {
+    width: 92%;
+  }
+  .fund-gauge b {
+    bottom: .18rem;
+    font-size: clamp(.6rem, 3cqw, .8rem);
+  }
+}
+
+@container (max-width: 24rem) {
+  .md-typeset .funds summary {
+    gap: .45rem;
+    font-size: .72rem;
+  }
+  .fund-right {
+    min-width: 0;
+  }
+  .md-typeset .fund-item dl {
+    grid-template-columns: 1fr;
+  }
+  .fund-spark {
+    display: none;
+  }
+  .fund-axis {
+    gap: .2rem;
+  }
+  .fund-axis .fund-range button {
+    padding-inline: .35rem;
+    font-size: .6rem;
+  }
+  .fund-kpis {
+    gap: .75rem;
+  }
+  .funds .fund-tabs {
+    gap: .7rem;
+  }
+}
+
+@container (max-width: 17rem) {
+  .fund-axis small {
+    display: none;
+  }
+  .fund-axis {
+    justify-content: center;
+  }
+}
