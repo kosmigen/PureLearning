@@ -51,10 +51,10 @@
   {% endif %}
   <nav class="{{ class }}" aria-label="主导航" data-md-level="0">
     <label class="md-nav__title" for="__drawer">
-      <a href="{{ nav.homepage.url | url }}" class="md-nav__button md-logo" aria-label="{{ config.site_name }}">
-        {% include "partials/logo.html" %}
+      <a href="{{ nav.homepage.url | url }}" class="md-nav__button md-logo kb-brand kb-brand--drawer" aria-label="{{ config.site_name }}">
+        <span class="kb-brand__mark" aria-hidden="true">{% include "partials/brand-mark.html" %}</span>
+        <span class="kb-brand__signature">{{ config.site_name }}</span>
       </a>
-      {{ config.site_name }}
     </label>
     <ul class="md-nav__list" data-md-scrollfix>
       {% for section in config.extra.site_navigation %}

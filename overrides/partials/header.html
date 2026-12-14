@@ -1,14 +1,15 @@
 {# Preserve Material controls and direct-header selectors; add shared section navigation. #}
 <header class="md-header kb-site-header" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="{{ lang.t('header') }}">
-    <a href="{{ config.extra.homepage | d(nav.homepage.url, true) | url }}" title="{{ config.site_name | e }}" class="md-header__button md-logo" aria-label="{{ config.site_name }}" data-md-component="logo">
-      {% include "partials/logo.html" %}
-    </a>
     <label class="md-header__button md-icon" for="__drawer">
       {% set icon = config.theme.icon.menu or "material/menu" %}
       {% include ".icons/" ~ icon ~ ".svg" %}
     </label>
-    <div class="md-header__title" data-md-component="header-title">
+    <a href="{{ config.extra.homepage | d(nav.homepage.url, true) | url }}" title="{{ config.site_name | e }}" class="kb-brand" aria-label="{{ config.site_name }}" data-md-component="logo">
+      <span class="kb-brand__mark" aria-hidden="true">{% include "partials/brand-mark.html" %}</span>
+      <span class="kb-brand__signature">{{ config.site_name }}</span>
+    </a>
+    <div class="md-header__title kb-header-title-sr" data-md-component="header-title" aria-hidden="true">
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
