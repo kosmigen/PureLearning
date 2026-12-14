@@ -1,9 +1,26 @@
 import './funds.css';
-import { Allocation, Performance, Earnings } from './Insights.jsx';
 import * as Tabs from '@radix-ui/react-tabs';
 import { motion } from 'motion/react';
-import { useEffect, useId, useRef, useState } from 'react';
-import { Calendar, PlanTrend, SparkLineChart, Trend, money, signed, percent } from './FundCharts.jsx';
+import { Component, lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
+import { Trend, money, signed, percent } from './FundCharts.jsx';
+
+const insights = () => import('./Insights.jsx');
+const plans = () => import('./PlanCharts.jsx');
+const chart = (load, name) => lazy(async () => ({ default: (await load())[name] }));
+const Allocation = chart(insights, 'Allocation');
+const Performance = chart(insights, 'Performance');
+const Earnings = chart(insights, 'Earnings');
+const Calendar = chart(plans, 'Calendar');
+const PlanTrend = chart(plans, 'PlanTrend');
+const SparkLineChart = chart(plans, 'SparkLineChart');
+
+class ChartBoundary extends Component {
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (this.state?.failed) return <button onClick={() => location.reload()}>重新加载图表</button>;
+    return <Suspense fallback={null}>{this.props.children}</Suspense>;
+  }
+}
 
 const scheme = () => document.body.dataset.mdColorScheme === 'slate' ? 'dark' : 'light';
 const sign = n => n > 0 ? 'positive' : n < 0 ? 'negative' : '';
@@ -277,12 +294,14 @@ export default function Finance({ data, description = '' }) {
           {page === name && <motion.span className="kc-line" layoutId={tabId} transition={{ duration: 0.24 }}/>}
         </Tabs.Trigger>)}
       </Tabs.List>
-      <Tabs.Content value="配置"><Allocation funds={all} open={f => navigate('持仓', '全部', f)}/></Tabs.Content>
-      <Tabs.Content value="收益"><Performance funds={all}/></Tabs.Content>
-      <Tabs.Content value="盈亏"><Earnings funds={all}/></Tabs.Content>
-      <Tabs.Content value="总览"><Summary data={data} all={all} mode={mode} navigate={navigate}/></Tabs.Content>
-      <Tabs.Content value="持仓"><Holdings all={all} mode={mode} initialGroup={group} selected={selected}/></Tabs.Content>
-      <Tabs.Content value="定投"><Plan data={data} mode={mode}/></Tabs.Content>
+      <ChartBoundary key={page}>
+        <Tabs.Content value="配置"><Allocation funds={all} open={f => navigate('持仓', '全部', f)}/></Tabs.Content>
+        <Tabs.Content value="收益"><Performance funds={all}/></Tabs.Content>
+        <Tabs.Content value="盈亏"><Earnings funds={all}/></Tabs.Content>
+        <Tabs.Content value="总览"><Summary data={data} all={all} mode={mode} navigate={navigate}/></Tabs.Content>
+        <Tabs.Content value="持仓"><Holdings all={all} mode={mode} initialGroup={group} selected={selected}/></Tabs.Content>
+        <Tabs.Content value="定投"><Plan data={data} mode={mode}/></Tabs.Content>
+      </ChartBoundary>
     </Tabs.Root>
   </div>;
 }
