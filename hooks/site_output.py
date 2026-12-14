@@ -4,9 +4,11 @@ import re
 from hashlib import blake2s
 from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlsplit
 
 from markupsafe import escape
+from PIL import Image, ImageDraw, ImageFont
 from mkdocs.plugins import CombinedEvent, event_priority
 
 
@@ -92,6 +94,46 @@ def _before_search(context, *, page, config, nav):
         page.content = re.sub(r"<pre(?=[\s>])", '<pre data-search-exclude="true"', page.content)
 
 
+def _post_card(page, config):
+    """A share-only fallback for posts without artwork. No external font requests."""
+    fonts = [
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "C:/Windows/Fonts/simsun.ttc",
+    ]
+    face = next((font for font in fonts if Path(font).is_file()), None)
+    date = page.config.date.created.strftime("%Y.%m.%d")
+    # Minimal Linux workers may only have the bundled Latin fonts.
+    title = str(page.title)
+    if not face and not title.isascii():
+        slug = unquote(page.url.rstrip("/").split("/")[-1]).replace("-", " ")
+        title = slug.title() if slug.isascii() else f"{config.site_name} / Blog"
+    canvas = Image.new("RGB", (1200, 630), "#f8f7f2")
+    draw = ImageDraw.Draw(canvas)
+    latin = ImageFont.load_default(size=35)
+    draw.text((80, 70), config.site_name, font=latin, fill="#21252b")
+    draw.text((1120, 70), date, font=latin, fill="#545e6e", anchor="ra")
+    draw.line((80, 145, 1120, 145), fill="#c6c9ca", width=2)
+    font = ImageFont.truetype(face, 64) if face else ImageFont.load_default(size=60)
+    lines = [""]
+    for char in title:
+        if draw.textlength(lines[-1] + char, font=font) > 1020:
+            if len(lines) == 4:
+                lines[-1] = lines[-1][:-1] + "…"
+                break
+            lines.append("")
+        lines[-1] += char
+    draw.multiline_text((80, 358), "\n".join(lines), font=font, anchor="lm",
+                        fill="#20252b", spacing=24)
+    name = blake2s(canvas.tobytes(), digest_size=12).hexdigest()
+    asset = f"assets/images/share/{name}.png"
+    path = Path(config.site_dir) / asset
+    path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(path, optimize=True)
+    return asset
+
+
 def _structured_data(page, context, config, origin):
     url = page.canonical_url
     title = str(context.get("search_title") or page.meta.get("title") or page.title)
@@ -167,9 +209,11 @@ def _page_metadata(context, *, page, config, nav):
         context["search_title"] = "技术文档"
 
     cover = page.meta.get("cover_sizes", {}).get(1440, {})
-    image = cover.get("url") or page.meta.get("image") or "assets/images/share.png"
+    image = cover.get("url") or page.meta.get("image")
+    if not image and page.meta.get("template") == "blog-post.html":
+        image = _post_card(page, config)
     if origin:
-        context["share_image"] = urljoin(origin, image)
+        context["share_image"] = urljoin(origin, image or "assets/images/share.png")
         context["structured_data"] = _structured_data(page, context, config, origin)
     return context
 
