@@ -7,6 +7,16 @@
   font-weight: 400 700;
 }
 
+/* The later face wins for Latin, with the full font available for other scripts. */
+@font-face {
+  font-family: "Caveat";
+  src: url("../fonts/caveat-latin.woff2") format("woff2");
+  font-display: swap;
+  font-style: normal;
+  font-weight: 400 700;
+  unicode-range: U+0020-007E;
+}
+
 @font-face {
   font-family: "Kosmigen Mono";
   src: url("../fonts/kosmigen-mono-latin.woff2") format("woff2");

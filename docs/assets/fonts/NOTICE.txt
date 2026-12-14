@@ -2,8 +2,10 @@ Font asset notice
 
 Caveat (home handwritten accents)
 - Source: https://github.com/google/fonts/tree/main/ofl/caveat
-- The complete variable font is self-hosted in WOFF2 format; glyphs and
-  font names are unchanged. Weights 400-700 remain variable.
+- caveat-latin.woff2 is an ASCII subset of the original caveat-variable.woff2.
+  Both are self-hosted. Weights 400-700 and layout features are retained.
+  Regenerate with fontTools 4.67 and Brotli in this directory:
+  pyftsubset caveat-variable.woff2 --unicodes=U+0020-007E --layout-features='*' --name-IDs='*' --flavor=woff2 --output-file=caveat-latin.woff2
 - Copyright 2014 The Caveat Project Authors.
 - The upstream copyright and SIL Open Font License are in caveat-OFL.txt.
 
