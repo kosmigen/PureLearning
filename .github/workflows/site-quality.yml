@@ -19,6 +19,12 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      build: ${{ steps.build.outcome }}
+      browser: ${{ steps.browser.outcome }}
+      lighthouse: ${{ steps.lighthouse.outcome }}
+      scores: ${{ steps.summary.outputs.scores }}
+      report: ${{ steps.artifact.outputs.artifact-url }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -38,6 +44,7 @@ jobs:
           restore-keys: |
             webp-v1-${{ hashFiles('hooks/blog_thumbnails.py', 'requirements.txt') }}-
       - name: Build the main site
+        id: build
         run: |
           python -m pip install -r requirements.txt
           npm ci --ignore-scripts
@@ -56,6 +63,7 @@ jobs:
           key: views-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: views-v1-
       - name: Check navigation, search and personal pages
+        id: browser
         run: |
           if [ -d reports/current ]; then mv reports/current reports/previous; fi
           python -m http.server 8833 --bind 127.0.0.1 --directory site > "$RUNNER_TEMP/site.log" 2>&1 &
@@ -70,9 +78,18 @@ jobs:
           path: reports/current
           key: views-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Lighthouse CI
+        id: lighthouse
         if: "!cancelled() && env.CHROME_PATH != ''"
         run: '"$RUNNER_TEMP/checks/node_modules/.bin/lhci" autorun --config=lighthouserc.json'
+      - name: Collect representative Lighthouse scores
+        id: summary
+        if: "!cancelled() && hashFiles('reports/lighthouse/manifest.json') != ''"
+        continue-on-error: true
+        run: |
+          scores=$(jq -c '[.[] | select(.isRepresentativeRun) | {url, summary}]' reports/lighthouse/manifest.json)
+          echo "scores=$scores" >> "$GITHUB_OUTPUT"
       - name: Save checks locally in Actions
+        id: artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -84,6 +101,10 @@ jobs:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      links: ${{ steps.links.outcome }}
+      npm: ${{ steps.npm.outcome }}
+      python: ${{ steps.python.outcome }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -95,6 +116,7 @@ jobs:
         with:
           node-version: '22'
       - name: Check external links and image sources
+        id: links
         uses: lycheeverse/lychee-action@v2
         with:
           args: >-
@@ -103,9 +125,11 @@ jobs:
             'docs/**/*.md' 'overrides/**/*.html'
           fail: true
       - name: Check JavaScript dependencies
+        id: npm
         if: "!cancelled()"
         run: npm audit --audit-level=high
       - name: Check Python dependencies
+        id: python
         if: "!cancelled()"
         run: |
           python -m pip install pip-audit
@@ -138,3 +162,22 @@ jobs:
           GSC_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
           SITE_ORIGIN: https://kosmigen.com/
         run: python3 scripts/check_indexing.py
+
+  notify:
+    needs: [audit, maintenance, indexing]
+    if: "!cancelled() && github.ref == 'refs/heads/main'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/send_quality_email.py
+          sparse-checkout-cone-mode: false
+      - name: Email the quality report
+        env:
+          QUALITY_RESULTS: ${{ toJSON(needs) }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python3 -I scripts/send_quality_email.py
