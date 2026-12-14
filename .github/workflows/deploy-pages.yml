@@ -86,6 +86,14 @@ jobs:
       - name: Install icon assets
         run: npm ci --ignore-scripts
 
+      - name: Reuse responsive image variants
+        uses: actions/cache@v4
+        with:
+          path: .cache/responsive-images
+          key: webp-v1-${{ hashFiles('hooks/blog_thumbnails.py', 'requirements.txt') }}-${{ hashFiles('docs/**/*.md', 'docs/assets/images/**') }}
+          restore-keys: |
+            webp-v1-${{ hashFiles('hooks/blog_thumbnails.py', 'requirements.txt') }}-
+
       - name: Check the main-site build
         run: |
           mkdocs build --strict --site-dir "$RUNNER_TEMP/kosmigen-main"
@@ -97,7 +105,7 @@ jobs:
       - name: Check custom JavaScript syntax
         run: |
           shopt -s nullglob
-          for script in docs/assets/javascripts/*.mjs docs/assets/javascripts/*.js; do
+          for script in docs/assets/javascripts/*.mjs docs/assets/javascripts/*.js docs/assets/javascripts/workers/*.js scripts/*.cjs; do
             node --check "$script"
           done
 
