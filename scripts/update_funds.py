@@ -1,0 +1,87 @@
+"""Refresh public NAV data. No trading credentials, portfolio values or remote JS execution."""
+from datetime import datetime, timedelta, timezone
+import json
+from math import isfinite
+from pathlib import Path
+import re
+import sys
+from urllib.request import Request, urlopen
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE = ROOT / "data/funds.json"
+CHINA = timezone(timedelta(hours=8))
+ORIGIN = "https://fund.eastmoney.com"
+
+
+def download(path):
+    request = Request(ORIGIN + path, headers={"Referer": ORIGIN + "/", "User-Agent": "Mozilla/5.0"})
+    with urlopen(request, timeout=25) as response:
+        return response.read(16_000_000).decode("utf-8-sig")
+
+
+def variable(text, key):
+    match = re.search(r"\bvar\s+" + re.escape(key) + r"\s*=\s*", text)
+    if not match:
+        raise ValueError(f"缺少 {key}")
+    return json.JSONDecoder().raw_decode(text, match.end())[0]
+
+
+def update(code, source, previous, kind, anchor=None, *, plan=False):
+    if variable(source, "fS_code") != code:
+        raise ValueError("代码不匹配")
+    name = variable(source, "fS_name")
+    prices = {}
+    for point in variable(source, "Data_netWorthTrend"):
+        day = datetime.fromtimestamp(point["x"] / 1000, CHINA).date().isoformat()
+        nav = point["y"]
+        if type(nav) not in (int, float) or not isfinite(nav) or nav <= 0:
+            raise ValueError("单位净值异常")
+        prices[day] = nav
+    if not prices or max(prices) < max(previous.get("prices", {}), default=""):
+        raise ValueError("净值为空或数据源回退")
+    prices = dict(sorted({**previous.get("prices", {}), **prices}.items()))
+    start = str(anchor or previous.get("start") or max(prices))
+    # Keep the full starting year for the separate recurring-investment backtest.
+    cutoff = start[:4] + "-01-01" if plan else start
+    days = [d for d in prices if d < cutoff][-90:] + [d for d in prices if d >= cutoff]
+    return dict(name=name, type=kind or previous.get("type", ""), start=start,
+                prices={d: prices[d] for d in days})
+
+
+def main():
+    meta = yaml.safe_load((ROOT / "docs/about/finance.md").read_text().split("---", 2)[1])
+    rows = meta.get("holdings", []) + meta.get("investments", [])
+    plans = {row.get("code") for row in meta.get("investments", [])}
+    codes = {row["code"]: row.get("as_of", meta.get("as_of")) for row in rows
+             if "code" in row and "cost" in row and "value" in row}
+    if any(not isinstance(c, str) or not re.fullmatch("[0-9]{6}", c) for c in codes):
+        raise ValueError("基金代码需要六位数字字符串")
+    old = json.loads(CACHE.read_text()) if CACHE.exists() else {}
+    fresh = {}
+    kinds = {}
+    if codes:
+        try:
+            kinds = {item[0]: item[3] for item in variable(download("/js/fundcode_search.js"), "r")}
+        except (OSError, ValueError, IndexError, TypeError) as error:
+            print(f"基金分类暂不可用，沿用已有分类 ({error})", file=sys.stderr)
+    failures = []
+    for code, anchor in codes.items():
+        try:
+            fresh[code] = update(code, download(f"/pingzhongdata/{code}.js"),
+                                 old.get(code, {}), kinds.get(code), anchor, plan=code in plans)
+            print(code, max(fresh[code]["prices"]))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+            failures.append(code)
+            print(f"{code} 沿用上次数据 ({error})", file=sys.stderr)
+            if code in old:
+                fresh[code] = old[code]
+    CACHE.parent.mkdir(exist_ok=True)
+    CACHE.write_text(json.dumps(fresh, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    if failures:
+        sys.exit("未更新 " + ", ".join(failures))
+
+
+if __name__ == "__main__":
+    main()
