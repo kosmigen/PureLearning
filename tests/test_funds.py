@@ -1,5 +1,5 @@
 """Fund accounting and quote ingestion without network or brokerage access."""
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 import json
 import unittest
@@ -7,7 +7,7 @@ import unittest
 from mkdocs.exceptions import ConfigurationError
 
 from hooks.personal import _finance
-from scripts.update_funds import update
+from scripts.update_funds import CHINA, needs_refresh, update
 
 
 def source(points):
@@ -16,6 +16,23 @@ def source(points):
 
 
 class QuotesTest(unittest.TestCase):
+    def test_push_catches_missed_monday_without_requiring_monday_qdii(self):
+        records = {
+            "000001": dict(name="指数", prices={"2026-12-11": 1}),
+            "000002": dict(name="指数(QDII)", prices={"2026-12-10": 2}),
+        }
+        codes = list(records)
+        for day in (12, 13, 14):
+            self.assertFalse(needs_refresh(codes, records, datetime(2026, 12, day, 10, tzinfo=CHINA)))
+        self.assertTrue(needs_refresh(codes, records, datetime(2026, 12, 14, 22, tzinfo=CHINA)))
+        morning = datetime(2026, 12, 15, 8, tzinfo=CHINA)
+        self.assertTrue(needs_refresh(codes, records, morning))
+        records["000001"]["prices"]["2026-12-14"] = 1.1
+        self.assertTrue(needs_refresh(codes, records, morning))
+        records["000002"]["prices"]["2026-12-11"] = 2.2
+        self.assertFalse(needs_refresh(codes, records, morning))
+        self.assertTrue(needs_refresh([*codes, "000003"], records, morning))
+
     def test_shanghai_dates_and_stable_anchor(self):
         first = update("000001", source([(1704038400000, 2)]), {}, "指数型")
         self.assertEqual(first["start"], "2024-01-01")

@@ -1,4 +1,6 @@
 """Refresh public NAV data. No trading credentials, portfolio values or remote JS execution."""
+import argparse
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
 import json
@@ -72,7 +74,25 @@ def update(code, source, previous, kind, anchor=None, *, plan=False):
                 prices={d: prices[d] for d in days})
 
 
-def main():
+def needs_refresh(codes, records, now):
+    """A push can catch up missing quotes. Only the provider decides actual NAV dates."""
+    if set(codes) != set(records):
+        return True
+    day = now.date()
+    if now.hour < 20:
+        day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    # QDII disclosures can trail domestic funds. Scheduled checks always query all codes.
+    previous = day - timedelta(days=3 if day.weekday() == 0 else 1)
+    for record in records.values():
+        target = previous if "QDII" in record.get("name", "").upper() else day
+        if max(record.get("prices", {}), default="") < target.isoformat():
+            return True
+    return False
+
+
+def main(*, if_stale=False):
     meta = yaml.safe_load((ROOT / "docs/about/finance.md").read_text().split("---", 2)[1])
     rows = meta.get("holdings", []) + meta.get("investments", [])
     plans = {row.get("code") for row in meta.get("investments", [])}
@@ -81,6 +101,9 @@ def main():
     if any(not isinstance(c, str) or not re.fullmatch("[0-9]{6}", c) for c in codes):
         raise ValueError("基金代码需要六位数字字符串")
     old = json.loads(CACHE.read_text()) if CACHE.exists() else {}
+    if if_stale and not needs_refresh(codes, old, datetime.now(CHINA)):
+        print("已有近期净值，跳过本次推送补查。")
+        return
     fresh = {}
     kinds = {}
     if codes:
@@ -105,9 +128,13 @@ def main():
     temporary = CACHE.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(fresh, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
     temporary.replace(CACHE)
+    dates = Counter(max(record["prices"]) for record in fresh.values())
+    print("最新净值日分布", ", ".join(f"{day} ({n} 只)" for day, n in sorted(dates.items())))
     if failures:
         sys.exit("未更新 " + ", ".join(failures))
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--if-stale", action="store_true", help="仅在推送时检查是否需要补抓净值")
+    main(if_stale=parser.parse_args().if_stale)

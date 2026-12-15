@@ -6,8 +6,9 @@ on:
       - main
   workflow_dispatch:
   schedule:
-    # 08:23 and 22:23 in Shanghai, including delayed disclosures.
+    # Shanghai: 22:23, 23:47, 06:47 and 08:23. Catch delayed or missed runs.
     - cron: "23 0,14 * * *"
+    - cron: "47 15,22 * * *"
 
 permissions:
   contents: read
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   refresh:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'push'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -37,7 +38,12 @@ jobs:
       - name: Refresh public fund data
         id: nav
         continue-on-error: true
-        run: python scripts/update_funds.py
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python scripts/update_funds.py --if-stale
+          else
+            python scripts/update_funds.py
+          fi
       - name: Save only changed quotes
         id: save
         run: |
@@ -50,16 +56,16 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Report missing quotes
+      - name: Report incomplete refresh
         if: steps.nav.outcome == 'failure'
-        run: echo "::warning::部分基金更新失败，已保留原有数据。"
+        run: |
+          echo "::error::基金净值未完全更新，请检查 Refresh public fund data 日志。"
+          exit 1
 
   build:
     needs: refresh
     if: >-
-      !cancelled() && (needs.refresh.result == 'skipped' ||
-      (needs.refresh.result == 'success' &&
-      (github.event_name != 'schedule' || needs.refresh.outputs.changed == 'true')))
+      !cancelled() && (github.event_name != 'schedule' || needs.refresh.outputs.changed == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
