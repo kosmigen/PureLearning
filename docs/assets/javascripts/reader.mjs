@@ -25,7 +25,7 @@ function mountReader() {
   // Capture the old URL and position before Material replaces the current page.
   const path = location.pathname;
   const key = "kosmigen:reading:" + path;
-  const navigation = content.querySelector(".kb-related, .kb-blog-post-nav");
+  const navigation = content.querySelector(".kb-blog-post-nav");
   let range = 0;
   let frame, timer, pending;
   let saved;

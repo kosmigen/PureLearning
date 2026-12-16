@@ -33,17 +33,6 @@
   {{ page.content }}
 {% endif %}
 {% if is_blog_post %}
-  {% if related_posts %}
-    <nav class="kb-related" aria-label="相关文章" data-nosnippet>
-      <div class="kb-related__label">相关文章</div>
-      {% for other, shared in related_posts %}
-        <a href="{{ other.url | url | e }}">
-          <span>{{ other.title | e }}</span>
-          <small>{{ shared | join(" · ") | e }}</small>
-        </a>
-      {% endfor %}
-    </nav>
-  {% endif %}
   {% include "partials/blog-post-navigation.html" %}
   {% include "partials/blog-random.html" %}
   </div>

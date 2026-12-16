@@ -1,13 +1,10 @@
-"""Check search indexing, article recommendations and share previews."""
+"""Check search indexing, article navigation and share previews."""
 
-from datetime import datetime, timezone
 from html.parser import HTMLParser
 import json
-from types import SimpleNamespace
 import unittest
 from urllib.parse import urlsplit
 
-from hooks.blog_metadata import _related_posts
 from site_fixture import built_site
 
 
@@ -27,20 +24,16 @@ class Head(HTMLParser):
 
 
 class DiscoveryTests(unittest.TestCase):
-    def test_related_posts_prefer_shared_tags_then_recent_dates(self):
-        def post(day, tags, draft=False):
-            date = SimpleNamespace(created=datetime(2026, 1, day, tzinfo=timezone.utc))
-            config = SimpleNamespace(categories=tags, draft=draft, date=date)
-            return SimpleNamespace(url=f"blog/{day}/", config=config)
-
-        page = post(1, ["技术", "Java"])
-        candidates = [page, post(2, ["技术"]), post(3, ["Java", "技术"]),
-                      post(4, ["Java"]), post(5, ["技术"]), post(6, ["生活"]),
-                      post(7, ["技术", "Java"], draft=True)]
-        result = _related_posts(page, candidates)
-        self.assertEqual([entry.url for entry, tags in result], ["blog/3/", "blog/5/", "blog/4/"])
-        self.assertEqual(result[0][1], ["Java", "技术"])
-        self.assertEqual(_related_posts(post(8, []), candidates), [])
+    def test_posts_keep_navigation_without_recommendations(self):
+        site, _ = built_site()
+        for file in (site / "blog").rglob("index.html"):
+            html = file.read_text(encoding="utf-8")
+            if '<div class="kb-blog-post">' not in html:
+                continue
+            with self.subTest(post=file.relative_to(site)):
+                self.assertNotIn('aria-label="相关文章"', html)
+                self.assertIn('class="kb-blog-post-nav"', html)
+                self.assertIn('data-blog-random=', html)
 
     def test_search_content_and_fields(self):
         site, _ = built_site()
