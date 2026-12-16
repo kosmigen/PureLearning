@@ -1,137 +1,183 @@
-# 迭代器、生成器与上下文协议
+# 迭代器、生成器与上下文管理器
 
-Python 的控制流并非仅靠硬编码的语法关键字驱动，而是建立在一套高度统一的**对象协议（Data Model Protocols）**之上：`for` 循环背后是**迭代协议**，`yield` 流式计算背后是**生成器协议**，`with` 资源管理背后是**上下文管理协议**，而 `async` / `await` 并发模型则是将生成器与迭代/上下文协议向异步维度的自然延伸。理解这四大协议，是从“会写 Python 语法”迈向“掌握 Python 运行时心智模型”的核心分水岭。
+本文系统梳理 Python 的迭代协议、`itertools` 常用算子、生成器与 `yield from` 委托、上下文管理器与 `contextlib`，以及对应的异步迭代与异步上下文协议。示例基于 Python 3.14（标准语法适用于 Python 3.12+）。
 
----
+可迭代对象负责提供迭代器，迭代器自身记录遍历位置，生成器是语言内置提供的一种迭代器。判断一份数据能否反复读取、以及资源在何时关闭，核心在于分清容器、游标与作用域的生命周期。
 
-## 迭代协议（Iteration Protocol）
+## 为什么同一份数据第二次求和得到零
 
-### 可迭代对象（Iterable：实现 `__iter__`）与迭代器（Iterator：同时实现 `__iter__` 与 `__next__`）的严格区分
+先看一个常见现象：把列表交给生成器函数转换后，依次做一次 `next` 和两次 `sum`。
 
-在 Python 数据模型中，**可迭代对象（`Iterable`）**与**迭代器（`Iterator`）**承担着截然不同的职责：
+```python
+def read_counts(lines):
+    for line in lines:
+        yield int(line)
 
-- **可迭代对象（`Iterable`）**：代表**数据容器或数据源**（如 `list`、`tuple`、`dict`、`str`）。只要一个对象实现了 `__iter__(self)` 方法并返回一个迭代器（或实现了传统的 `__getitem__` 序列索引协议），它就是 `Iterable`。
-- **迭代器（`Iterator`）**：代表**遍历过程中的有状态游标（Cursor）**。它必须同时实现两个方法：
-    1. `__next__(self)`：每次调用返回流中的下一个元素；当没有更多元素时，必须抛出 `StopIteration` 异常。
-    2. `__iter__(self)`：**返回迭代器自身（`return self`）**。这一设计使得迭代器本身也是可迭代对象，从而可以直接在 `for` 循环或其他接收 `Iterable` 的高阶函数（如 `sum()`、`list()`）中使用。
+
+source = ["12", "0", "8"]
+stream = read_counts(source)
+print(next(stream))
+print(sum(stream))
+print(sum(stream))
+print(sum(read_counts(source)))
+```
+
+输出：
+
+```text
+12
+8
+0
+20
+```
+
+第一次 `next(stream)` 消费了 `12`。随后第一次 `sum(stream)` 只拿到剩余的 `0` 和 `8`；游标到达末尾后，第二次 `sum(stream)` 没有任何元素可读，只能得到 `0`。最后重新调用 `read_counts(source)` 创建新的生成器对象，才再次从头读取。
+
+如果数据源是文件句柄，需要在 `with open(...)` 代码块内部把生成器消费完。只在 `with` 块里创建生成器对象、却拿到块外再遍历，迭代开始时文件早已关闭。
+
+## 迭代协议：从 `iter` 到 `next` { #iteration-protocol }
+
+`iter(obj)` 负责获取迭代器，`next(it)` 负责向前推进一项。耗尽时迭代器抛出 `StopIteration`，`for` 循环会在内部捕获该异常并正常结束。
+
+### 可迭代对象与迭代器的分工
+
+在 Python 数据模型中，**可迭代对象（`Iterable`）**与**迭代器（`Iterator`）**承担不同职责：
+
+- **可迭代对象（`Iterable`）**：代表数据容器或数据源（如 `list`、`tuple`、`dict`、`str`）。只要类实现了 `__iter__(self)` 并返回一个迭代器（或实现了传统的 `__getitem__` 索引协议），就是可迭代对象。
+- **迭代器（`Iterator`）**：代表遍历过程中的有状态游标，必须同时实现两个方法：
+  1. `__next__(self)`：返回流中的下一项；没有更多元素时抛出 `StopIteration`。
+  2. `__iter__(self)`：返回迭代器自身（`return self`）。这让迭代器本身也是 `Iterable`，可以直接交给 `for`、`sum()`、`list()` 等消费接口。
 
 | 维度 | 可迭代对象（`collections.abc.Iterable`） | 迭代器（`collections.abc.Iterator`） |
 | :--- | :--- | :--- |
-| **核心抽象** | 静态数据源或数据集合 | 单向推进的遍历游标（保存当前读取位置） |
-| **必需魔术方法** | `__iter__(self)`（或序列 `__getitem__`） | `__iter__(self)`（返回 `self`）与 `__next__(self)` |
-| **内置函数支持** | 支持 `iter(obj)`，**不支持** `next(obj)` | 同时支持 `iter(obj)`（返回自身）与 `next(obj)` |
-| **遍历复用性** | 可多次调用 `iter(obj)` 生成多个独立游标 | **一次性消耗**，耗尽后持续抛出 `StopIteration` |
-| **典型内置类型** | `list`、`tuple`、`dict`、`set`、`str`、`range` | `list_iterator`、生成器对象、`map`、`filter`、`zip` |
+| 核心角色 | 数据源或容器 | 单向推进的遍历游标（保存当前位置） |
+| 必需特殊方法 | `__iter__(self)`（或序列 `__getitem__`） | `__iter__(self)`（返回 `self`）与 `__next__(self)` |
+| 内置函数支持 | 支持 `iter(obj)`，不支持 `next(obj)` | 同时支持 `iter(obj)` 与 `next(obj)` |
+| 遍历复用性 | 可多次调用 `iter(obj)` 生成互不干扰的新游标 | 一次性消耗，耗尽后持续抛出 `StopIteration` |
+| 典型内置类型 | `list`、`tuple`、`dict`、`set`、`str`、`range` | `list_iterator`、生成器、`map`、`filter`、`zip` |
 
 ```python
 from collections.abc import Iterable, Iterator
 
 nums = [10, 20, 30]
-it = iter(nums)  # 调用 nums.__iter__() 创建独立的游标对象
+it = iter(nums)  # 调用 nums.__iter__() 创建游标
 
-# 1. list 是 Iterable，但绝不是 Iterator
-assert isinstance(nums, Iterable) is True
-assert isinstance(nums, Iterator) is False
-
-# 2. 迭代器同时是 Iterable 和 Iterator，且 iter(it) 返回自身
-assert isinstance(it, Iterable) is True
-assert isinstance(it, Iterator) is True
-assert iter(it) is it
-
-# 3. 通过 next() 推进游标状态
-assert next(it) == 10
-assert next(it) == 20
-assert next(it) == 30
+print(isinstance(nums, Iterable), isinstance(nums, Iterator))
+print(isinstance(it, Iterable), isinstance(it, Iterator), iter(it) is it)
+print(next(it), next(it), next(it))
 ```
 
-!!! warning "注意：`range` 对象不是迭代器"
-    初学者常将 `range(10)` 误认为迭代器。实际上 `range` 是一个**惰性不可变序列（`Iterable`）**——它不预先在内存中生成所有整数，而是在迭代或按下标访问时实时计算，且每次对其调用 `iter(range(10))` 都会返回一个全新的 `range_iterator`，因此 `range` 对象可以被无限次重复遍历。
+输出：
 
-### `for` 循环的底层展开等价模型：`iter()` 获取迭代器、`next()` 推进元素与捕获 `StopIteration` 终止
+```text
+True False
+True True True
+10 20 30
+```
 
-Python 的 `for item in iterable:` 语句是一层纯粹的语法糖。CPython 解释器在执行 `for` 循环时，对应的字节码为 `GET_ITER`（调用 `iter()`）与 `FOR_ITER`（循环调用 `next()` 并在内部高效捕获 `StopIteration`）。其严格等价的 Python 展开模型如下：
+> `range` 对象不是迭代器，而是惰性不可变序列（`Iterable`）。它不会预先在内存中展开所有整数，但每次调用 `iter(range(10))` 都会返回一个新的 `range_iterator`，因此可以反复遍历。
+
+### `for` 循环的展开模型与 `iter`/`next` 变体
+
+Python 的 `for item in iterable:` 语句对应底层字节码 `GET_ITER`（调用 `iter()`）和 `FOR_ITER`（循环推进 `next()` 并捕获 `StopIteration`）。它等价于下面的展开写法：
 
 ```python
-def manual_for_loop(iterable) -> list[int]:
+def manual_double(iterable) -> list[int]:
     results = []
-    # 步骤 1：对应字节码 GET_ITER，获取迭代器游标
-    iterator = iter(iterable)
-    
-    # 步骤 2：对应字节码 FOR_ITER，不断推进 next() 直至捕获 StopIteration
+    iterator = iter(iterable)  # 对应 GET_ITER
     while True:
         try:
-            item = next(iterator)
+            item = next(iterator)  # 对应 FOR_ITER
         except StopIteration:
-            break  # 正常耗尽信号，静默退出循环
-        
-        # 步骤 3：执行原本的 for 循环体
+            break
         results.append(item * 2)
     return results
 
-assert manual_for_loop([1, 2, 3]) == [2, 4, 6]
+
+print(manual_double([1, 2, 3]))
 ```
 
-此外，内置函数 `next(iterator, default)` 支持传入第二个默认值参数：当迭代器耗尽抛出 `StopIteration` 时，返回 `default` 而不将异常向上冒泡；同时 `iter(callable, sentinel)` 还支持双参数哨兵形式，不断调用无参可调用对象 `callable()` 直到返回值等于 `sentinel` 为止：
+输出：
+
+```text
+[2, 4, 6]
+```
+
+两个内置函数还有常用的双参数形式：
+
+- `next(iterator, default)`：迭代器耗尽时返回 `default`，不抛出 `StopIteration`。
+- `iter(callable, sentinel)`：反复调用无参可调用对象 `callable()`，直到返回值等于哨兵 `sentinel` 为止，常用于按固定块大小读取流。
 
 ```python
 it = iter([42])
-assert next(it, "EOF") == 42
-assert next(it, "EOF") == "EOF"  # 不抛出 StopIteration，直接返回默认值
+print(next(it, "EOF"), next(it, "EOF"))
 
-# 双参数 iter(callable, sentinel)：模拟流式分块读取直到遇到空字符串哨兵
-chunks = iter(["chunk1", "chunk2", ""].__iter__().__next__, "")
-assert list(chunks) == ["chunk1", "chunk2"]
+raw = iter(["chunk1", "chunk2", ""])
+chunks = iter(raw.__next__, "")  # 读到空字符串即停止
+print(list(chunks))
 ```
 
-### 传统序列回退协议：未实现 `__iter__` 时通过 `__getitem__(0, 1, ...)` 顺序访问直到 `IndexError`
+输出：
 
-为了向后兼容早期 Python 的序列类型，内置函数 `iter(obj)` 实现了**两级协议探测机制**：
+```text
+42 EOF
+['chunk1', 'chunk2']
+```
 
-1. **优先查找 `__iter__`**：如果对象所属类定义了 `__iter__`，直接调用它并校验返回值是否实现了 `__next__`。
-2. **序列回退（Sequence Fallback）**：如果未定义 `__iter__`，但定义了 `__getitem__(self, index)`，`iter(obj)` 会自动创建一个内置的包装迭代器，从整数索引 `0` 开始依次调用 `obj[0]`、`obj[1]`、`obj[2]`……一旦捕获到 `IndexError` 或 `StopIteration`，即视为迭代结束。
+### 传统序列回退协议
+
+为兼容早期 Python 序列，内置函数 `iter(obj)` 按两级规则探测：
+
+1. 优先查找 `__iter__`，调用它并检查返回值是否实现 `__next__`。
+2. 若类未定义 `__iter__`，但定义了 `__getitem__(self, index)`，`iter(obj)` 会自动创建一个内置包装迭代器，从索引 `0` 开始依次请求 `obj[0]`、`obj[1]`……直到捕获 `IndexError` 或 `StopIteration`。
 
 ```python
 from collections.abc import Iterable
 
+
 class LegacyParagraph:
-    """未实现 __iter__，仅实现从 0 开始的 __getitem__"""
     def __init__(self, text: str) -> None:
         self._words = text.split()
 
     def __getitem__(self, index: int) -> str:
-        return self._words[index]  # 越界时 list 自动抛出 IndexError
+        return self._words[index]
+
 
 para = LegacyParagraph("Python protocol design")
-
-# 依然能够被 iter() 和 for 循环正常消费
-assert list(para) == ["Python", "protocol", "design"]
-
-# 注意：isinstance(..., Iterable) 仅检查是否实现 __iter__，对回退协议返回 False
-assert isinstance(para, Iterable) is False
+print(list(para))
+print(isinstance(para, Iterable))
 ```
 
-!!! tip "工程实践"
-    现代 Python（3.12+）代码中编写自定义可迭代容器时，**应始终显式实现 `__iter__`**，不要依赖 `__getitem__` 回退协议。显式实现 `__iter__` 不仅能通过 `isinstance(obj, Iterable)` 和静态类型检查器（`mypy` / `pyright`）的协议校验，还能避免意外将非整数键映射对象暴露给迭代逻辑。
+输出：
 
-### 一次性消耗陷阱：为什么迭代器不能被重复遍历，以及如何通过将容器（Iterable）与游标（Iterator）分离来支持多次遍历
+```text
+['Python', 'protocol', 'design']
+False
+```
 
-工程中最常见的迭代 Bug 之一，是将**同一个对象既当作容器又当作迭代器**（即在容器类自身上直接实现 `__next__` 且令 `__iter__` 返回 `self`），或者将生成器/`map`/`zip` 返回的迭代器赋给变量后进行二次遍历。
+`isinstance(para, Iterable)` 仅检查类是否实现了 `__iter__`，不会识别 `__getitem__` 回退协议。现代 Python 代码编写自定义容器时，应始终显式实现 `__iter__`，既能通过 `Iterable` 运行期与静态类型检查，也能避免非整数键映射被意外当作序列遍历。
+
+### 一次性消耗陷阱与容器游标分离
+
+常见的迭代缺陷，是把容器自身当作迭代器（在容器类上直接实现 `__next__` 并让 `__iter__` 返回 `self`），或把生成器、`map`、`zip` 对象赋值给变量后多次遍历：
 
 ```python
-# 陷阱演示：迭代器一旦耗尽，后续遍历均为空集
-evens_iter = (x for x in [1, 2, 3, 4] if x % 2 == 0)
-first_pass = list(evens_iter)
-second_pass = list(evens_iter)  # 游标已到达末尾，直接触发 StopIteration
-
-assert first_pass == [2, 4]
-assert second_pass == []
+evens = (x for x in [1, 2, 3, 4] if x % 2 == 0)
+print("第一轮:", list(evens))
+print("第二轮:", list(evens))
 ```
 
-如果函数入参声明为 `Iterable[T]`，但函数体内需要多次遍历该参数，可以通过 `if iter(data) is data:` 检测传入的是否是一次性迭代器，或将其提前物化为 `tuple`/`list`。而在设计自定义数据容器时，**必须将容器（`Iterable`）与游标（`Iterator`）解耦**：
+输出：
+
+```text
+第一轮: [2, 4]
+第二轮: []
+```
+
+如果函数入参声明为 `Iterable[T]` 且函数体需要多次遍历该参数，可用 `if iter(data) is data:` 判断它是否为一次性迭代器，并在必要时先转为 `tuple` 或 `list`。编写支持重复遍历的自定义容器时，应当把容器与游标拆开：容器不保存遍历位置，每次 `__iter__` 返回全新的游标实例（或直接把 `__iter__` 写成生成器函数）。
 
 ```python
 class CountdownIterator:
-    """独立游标（Iterator）：维护单次遍历的当前计数值"""
     def __init__(self, start: int) -> None:
         self._current = start
 
@@ -141,80 +187,91 @@ class CountdownIterator:
     def __next__(self) -> int:
         if self._current <= 0:
             raise StopIteration
-        val = self._current
+        value = self._current
         self._current -= 1
-        return val
+        return value
 
 
 class CountdownRange:
-    """可复用容器（Iterable）：不保存游标状态，每次 __iter__ 返回新游标"""
     def __init__(self, start: int) -> None:
         self.start = start
 
     def __iter__(self) -> CountdownIterator:
-        return CountdownIterator(self.start)  # 或直接使用生成器 yield 简化
+        return CountdownIterator(self.start)
 
 
 countdown = CountdownRange(3)
-assert list(countdown) == [3, 2, 1]
-assert list(countdown) == [3, 2, 1]  # 支持无限次独立遍历，互不干扰
+print(list(countdown))
+print(list(countdown))
 ```
 
-### `itertools` 标准库核心算子分类速览（无限迭代器、有限组合流与排列组合）
+输出：
 
-Python 标准库 `itertools` 模块提供了一整套基于 C 语言实现的高性能惰性迭代器算子，能在不分配中间列表内存的前提下完成复杂的数据流变换。
+```text
+[3, 2, 1]
+[3, 2, 1]
+```
 
-| 分类 | 核心算子 | 功能语义与 Python 3.12+ 亮点 |
+### `itertools` 核心惰性算子速览
+
+标准库 `itertools` 提供了一套 C 实现的惰性迭代器算子，能在不构造中间列表的前提下组合复杂的数据流变换。
+
+| 分类 | 核心算子 | 功能语义与版本说明 |
 | :--- | :--- | :--- |
-| **无限迭代器** | `count(start=0, step=1)` | 生成无限等差数列：`start, start+step, ...` |
-| | `cycle(iterable)` | 缓存元素并无限循环重复序列：`A, B, C, A, B, C, ...` |
-| | `repeat(elem[, n])` | 重复生成同一个对象（指定 `n` 时为有限次） |
-| **有限流切片与拼接** | `islice(iterable, start, stop[, step])` | 对任意迭代器做惰性切片（无需物化为 `list`） |
+| 无限迭代器 | `count(start=0, step=1)` | 无限等差数列：`start, start+step, ...` |
+| | `cycle(iterable)` | 缓存元素并无限循环重复：`A, B, C, A, B, C, ...` |
+| | `repeat(elem[, n])` | 重复产出同一对象（指定 `n` 时有限） |
+| 切片与拼接 | `islice(iterable, start, stop[, step])` | 对任意迭代器做惰性切片 |
 | | `chain(*iterables)` / `chain.from_iterable()` | 将多个可迭代对象首尾串联为单一惰性流 |
-| | `batched(iterable, n, *, strict=False)` | **Python 3.12 新增**：按固定大小 `n` 分块产出元组（3.13 新增 `strict` 参数） |
-| | `pairwise(iterable)` | 产出连续重叠二元组：`(s0, s1), (s1, s2), ...` |
-| **过滤与折叠** | `takewhile(pred, it)` / `dropwhile(pred, it)` | 当谓词 `pred` 为真时持续产出 / 持续跳过，首次为假后停止判定 |
-| | `compress(data, selectors)` | 根据布尔掩码序列 `selectors` 筛选 `data` 元素 |
-| | `accumulate(iterable[, func, *, initial])` | 产出累积归约过程值（默认求和，可传入 `operator.mul` 或 `max`） |
-| | `groupby(iterable, key=None)` | 将**相邻**且 `key` 相同的元素分组（使用前通常需先按同一 `key` 排序） |
-| **排列组合（Combinatoric）** | `product(*iterables, repeat=1)` | 笛卡尔积，等价于多层嵌套 `for` 循环 |
-| | `permutations(iterable, r=None)` | 长度为 `r` 的无重复索引全排列 |
-| | `combinations(iterable, r)` | 长度为 `r` 的有序组合（元素不重复）；`combinations_with_replacement` 允许自身重复 |
+| | `batched(iterable, n, *, strict=False)` | 按固定大小 `n` 分块产出元组（3.12 新增，3.13 新增 `strict`） |
+| | `pairwise(iterable)` | 产出相邻重叠二元组：`(s0, s1), (s1, s2), ...` |
+| 过滤与折叠 | `takewhile(pred, it)` / `dropwhile(pred, it)` | 谓词为真时持续产出 / 持续跳过，首次为假后停止判定 |
+| | `compress(data, selectors)` | 按布尔掩码 `selectors` 筛选 `data` |
+| | `accumulate(iterable[, func, *, initial])` | 产出累积归约中间值（默认求和，可传 `operator.mul` 等） |
+| | `groupby(iterable, key=None)` | 将**相邻**且 `key` 相同的元素分组（通常需先按同 `key` 排序） |
+| 排列组合 | `product(*iterables, repeat=1)` | 笛卡尔积，等价于多层嵌套 `for` |
+| | `permutations(iterable, r=None)` | 长度为 `r` 的无重复索引排列 |
+| | `combinations(iterable, r)` | 长度为 `r` 的有序组合；`combinations_with_replacement` 允许重复取自身 |
 
 ```python
 import itertools
 
-# 1. Python 3.12+ itertools.batched：分批处理数据库写入或 API 请求
-records = range(1, 8)
-batches = list(itertools.batched(records, 3))
-assert batches == [(1, 2, 3), (4, 5, 6), (7,)]
+# 1. 分批处理：Python 3.12+ itertools.batched（3.13+ 支持 strict=True 校验整除）
+print(list(itertools.batched(range(1, 8), 3)))
 
-# 2. islice + count：惰性截取无限序列中的前 4 个奇数
-odds = list(itertools.islice(itertools.count(start=1, step=2), 4))
-assert odds == [1, 3, 5, 7]
+# 2. 惰性截取无限序列中的前 4 个奇数
+odds = itertools.islice(itertools.count(start=1, step=2), 4)
+print(list(odds))
 
-# 3. chain.from_iterable + pairwise：展平二维流并计算相邻差分
+# 3. 展平二维序列并计算相邻差值
 nested = [[10, 13], [19, 20]]
 flat = itertools.chain.from_iterable(nested)
 diffs = [b - a for a, b in itertools.pairwise(flat)]
-assert diffs == [3, 6, 1]
+print(diffs)
 ```
 
----
+输出：
 
-## 生成器（Generators）：`yield` 与 `yield from`
+```text
+[(1, 2, 3), (4, 5, 6), (7,)]
+[1, 3, 5, 7]
+[3, 6, 1]
+```
 
-### 生成器函数与普通函数的本质差异：调用返回生成器对象、暂停与恢复栈帧（Frame）状态
+## 生成器与委托 { #generatorsyield-yield-from }
 
-在 Python 中，只要函数体内部出现了 `yield` 关键字（无论是否能执行到），编译器就会将该函数的代码对象标记为 `CO_GENERATOR`。调用生成器函数时，它与普通函数有本质区别：
+`yield` 交出当前值并暂停执行，下一次请求从暂停处恢复。`yield from` 可以将一段迭代以及双向控制通道直接委托给子生成器或任意可迭代对象。
 
-1. **调用不立即执行函数体**：调用 `gen_func()` 不会运行函数内的任何一行代码，而是立即返回一个实现了迭代器协议的**生成器对象（`types.GeneratorType`）**。
-2. **栈帧（Frame）分配在堆内存并支持挂起/恢复**：普通函数调用时在调用栈上创建栈帧，遇到 `return` 后栈帧立即销毁；而生成器对象内部持有一个独立的执行栈帧（`gi_frame`），保存着局部变量表、指令指针（`f_lasti`）和求值栈：
-    - 每次调用 `next(gen)` 时，解释器恢复 `gi_frame` 并从上次暂停处继续执行，直到遇到下一个 `yield expr`，将 `expr` 的值产出给调用方，并**原地冻结**当前栈帧。
-    - 当函数体执行完毕或遇到 `return value` 时，栈帧销毁并抛出 `StopIteration(value)`。
+### 生成器函数与堆上栈帧
+
+只要函数体中出现 `yield` 关键字（哪怕该分支运行期从未走到），编译器就会给函数的代码对象打上 `CO_GENERATOR` 标志。它与普通函数有两点核心差异：
+
+1. **调用时不执行函数体**：调用 `gen_func()` 不会运行其中的任何语句，而是立即返回一个实现了迭代器协议的生成器对象（`types.GeneratorType`）。
+2. **栈帧分配在堆上并可暂停/恢复**：普通函数返回后调用栈帧随即销毁；生成器对象内部持有独立栈帧 `gi_frame`，保留局部变量表（`f_locals`）、指令偏移（`f_lasti`）和求值栈。每次 `next(gen)` 恢复 `gi_frame` 执行到下一个 `yield expr` 后原地冻结；当函数执行完毕或遇到 `return value` 时，栈帧释放并抛出 `StopIteration(value)`。
 
 ```python
 import inspect
+
 
 def simple_gen(x: int):
     y = x + 1
@@ -222,64 +279,69 @@ def simple_gen(x: int):
     z = y * 10
     yield z
 
+
 g = simple_gen(5)
-assert inspect.isgeneratorfunction(simple_gen) is True
-assert inspect.isgenerator(g) is True
-
-# 首次 next()：执行到第一个 yield y 暂停，局部变量 x=5, y=6 保留在 gi_frame 中
-assert next(g) == 6
-assert g.gi_frame.f_locals == {"x": 5, "y": 6}
-
-# 第二次 next()：从暂停处恢复，计算 z=60 并产出
-assert next(g) == 60
-assert g.gi_frame.f_locals == {"x": 5, "y": 6, "z": 60}
+print(inspect.isgeneratorfunction(simple_gen), inspect.isgenerator(g))
+print("第一次产出:", next(g), "局部变量:", g.gi_frame.f_locals)
+print("第二次产出:", next(g), "局部变量:", g.gi_frame.f_locals)
 ```
 
-### 生成器对象的生命周期状态（`GEN_CREATED` / `GEN_RUNNING` / `GEN_SUSPENDED` / `GEN_CLOSED`）
+输出：
 
-通过 `inspect.getgeneratorstate(gen)` 可以精确观测生成器对象在其生命周期中的四个状态迁移：
+```text
+True True
+第一次产出: 6 局部变量: {'x': 5, 'y': 6}
+第二次产出: 60 局部变量: {'x': 5, 'y': 6, 'z': 60}
+```
+
+### 生成器对象的生命周期状态
+
+通过 `inspect.getgeneratorstate(gen)` 可以观察生成器在其生命周期内的四个状态：
 
 | 状态常量 | 触发时机与含义 | `gi_frame` 与 `gi_running` 特征 |
 | :--- | :--- | :--- |
-| `GEN_CREATED` | 刚调用生成器函数创建对象，尚未执行过第一次 `next()` 或 `send(None)` | `gi_frame` 非空，`f_lasti` 处于起始位置 |
-| `GEN_RUNNING` | 解释器当前正在该生成器栈帧内部执行代码（仅在生成器内部自省或多线程竞争时可见） | `gi_running is True` |
-| `GEN_SUSPENDED` | 在某个 `yield` 表达式处暂停挂起，等待外部下一次唤醒 | `gi_frame` 非空，`gi_running is False` |
-| `GEN_CLOSED` | 生成器自然耗尽（抛出 `StopIteration`）、内部未捕获异常退出或调用了 `gen.close()` | `gi_frame is None`（栈帧已释放） |
+| `GEN_CREATED` | 刚创建，尚未调用过第一次 `next()` 或 `send(None)` | `gi_frame` 非空，停在起始位置 |
+| `GEN_RUNNING` | 解释器正在执行该生成器栈帧（仅在内部自省或多线程竞争时可见） | `gi_running is True` |
+| `GEN_SUSPENDED` | 暂停在某个 `yield` 表达式处，等待下次唤醒 | `gi_frame` 非空，`gi_running is False` |
+| `GEN_CLOSED` | 自然耗尽、内部抛出未捕获异常或调用 `gen.close()` | `gi_frame is None`（栈帧已释放） |
 
 ```python
 import inspect
 
+
 def lifecycle_demo():
-    # 在生成器内部观测自身，处于 GEN_RUNNING
     yield inspect.getgeneratorstate(g)
 
+
 g = lifecycle_demo()
-assert inspect.getgeneratorstate(g) == inspect.GEN_CREATED
-
-running_state = next(g)
-assert running_state == inspect.GEN_RUNNING
-assert inspect.getgeneratorstate(g) == inspect.GEN_SUSPENDED
-
-try:
-    next(g)
-except StopIteration:
-    pass
-
-assert inspect.getgeneratorstate(g) == inspect.GEN_CLOSED
+print("创建后:", inspect.getgeneratorstate(g))
+print("运行中:", next(g))
+print("暂停中:", inspect.getgeneratorstate(g))
+next(g, None)
+print("结束后:", inspect.getgeneratorstate(g))
 ```
 
-### 生成器双向通信接口：`send(value)` 注入值、`throw(exc)` 注入异常与 `close()` 触发 `GeneratorExit`
+输出：
 
-PEP 342 将 `yield` 从单向输出语句升级为**双向表达式**（`received = yield produced`），赋予了生成器对象三个控制接口，使其成为早期协程的基石：
+```text
+创建后: GEN_CREATED
+运行中: GEN_RUNNING
+暂停中: GEN_SUSPENDED
+结束后: GEN_CLOSED
+```
 
-1. **`gen.send(value)`**：将 `value` 作为当前暂停处 `yield` 表达式的求值结果注入生成器内部，并推进到下一个 `yield`。
-    - **预激约束（Priming）**：处于 `GEN_CREATED` 状态的生成器尚未到达任何 `yield` 接收点，因此**首次唤醒必须调用 `next(gen)` 或 `gen.send(None)`**，否则会直接抛出 `TypeError: can't send non-None value to a just-started generator`。
-2. **`gen.throw(exc)`**：在生成器当前暂停的 `yield` 位置原地抛出异常 `exc`。若生成器内部通过 `try...except` 捕获了该异常并继续执行到下一个 `yield`，则该产出值作为 `throw()` 的返回值；若未捕获，则异常向上冒泡且生成器进入 `GEN_CLOSED`。
-3. **`gen.close()`**：在暂停的 `yield` 处注入 `GeneratorExit` 异常（注意 `GeneratorExit` 直接继承自 `BaseException` 而非 `Exception`），用于触发生成器的 `finally` 或 `with` 资源清理逻辑。
+### 双向通信：`send`、`throw` 与 `close`
+
+PEP 342 将 `yield` 定义为双向表达式 `received = yield produced`，使生成器具备三个控制方法：
+
+1. **`gen.send(value)`**：将 `value` 作为当前暂停处 `yield` 表达式的求值结果传回生成器内部，并推进到下一个 `yield`。处于 `GEN_CREATED` 状态的生成器尚未停在任何 `yield` 处，因此**首次唤醒必须调用 `next(gen)` 或 `gen.send(None)`**（称为预激），直接发送非 `None` 值会抛出 `TypeError`。
+2. **`gen.throw(exc)`**：在当前暂停的 `yield` 处抛出异常实例 `exc`（Python 3.12 起弃用三参数形式 `throw(type, val, tb)`）。若生成器内部捕获了异常并继续执行到下一个 `yield`，产出的值作为 `throw()` 的返回值；若未捕获，异常向外传播且生成器进入 `GEN_CLOSED`。
+3. **`gen.close()`**：在暂停的 `yield` 处注入 `GeneratorExit`（直接继承自 `BaseException` 而非 `Exception`），触发生成器的 `finally` 或 `with` 清理逻辑。
 
 ```python
 class ResetSignal(Exception):
-    """用于重置累加器的控制信号异常"""
+    pass
+
 
 def running_accumulator(initial: int = 0):
     total = initial
@@ -290,32 +352,40 @@ def running_accumulator(initial: int = 0):
                 if delta is not None:
                     total += delta
             except ResetSignal:
-                total = 0  # 捕获 throw 注入的信号并继续运行到下一轮 yield
+                total = 0
     finally:
-        # gen.close() 触发 GeneratorExit 时必定执行此清理块
-        total = -1
+        print("accumulator closed")
+
 
 acc = running_accumulator(10)
-assert next(acc) == 10                 # 预激生成器，产出初始值 10
-assert acc.send(5) == 15               # 注入 5，total 变为 15 并产出
-assert acc.send(20) == 35              # 注入 20，total 变为 35 并产出
-assert acc.throw(ResetSignal()) == 0   # 注入异常重置状态，并返回下一轮 yield 的 0
-acc.close()                            # 触发 GeneratorExit，执行 finally 后关闭
+print(next(acc))                # 预激，产出初始值 10
+print(acc.send(5))              # 注入 5 -> 15
+print(acc.send(20))             # 注入 20 -> 35
+print(acc.throw(ResetSignal())) # 注入重置信号 -> 0
+acc.close()                     # 触发 GeneratorExit，执行 finally
 ```
 
-!!! warning "注意：切勿在拦截 `GeneratorExit` 后继续 `yield` 值"
-    当外部调用 `gen.close()` 或垃圾回收器销毁未耗尽的生成器时，生成器内部若捕获了 `GeneratorExit`（或使用了裸 `except:`）并尝试再次执行 `yield value`，解释器会立即抛出 `RuntimeError: generator ignored GeneratorExit`。清理资源应当始终放在 `try ... finally` 或 `with` 块中完成。
+输出：
 
-### `yield from` 子生成器委托语法：打通调用方与子生成器的双向通道并自动捕获 `StopIteration.value` 返回值
+```text
+10
+15
+35
+0
+accumulator closed
+```
 
-在需要组合或递归调用多个生成器时，如果使用传统的 `for item in subgen: yield item`，它只能单向转发产出的值，无法将调用方的 `send()`、`throw()` 和 `close()` 透传给内层子生成器。Python 引入的 `result = yield from subgen`（PEP 380）构建了一条**透明双向管道**：
+> 不要在生成器内部捕获 `GeneratorExit` 后再次执行 `yield`。一旦拦截了 `GeneratorExit` 并继续产出值，解释器会立即抛出 `RuntimeError: generator ignored GeneratorExit`。清理逻辑应放在 `try ... finally` 或 `with` 块中。
 
-- **双向直通**：调用方对委派生成器（Delegating Generator）发起的每一次 `next()`、`send(val)`、`throw(exc)` 与 `close()`，都会由解释器直接转发给底层的子生成器（Subgenerator），委派生成器自身在此期间处于挂起阻塞状态。
-- **自动捕获 `return` 返回值**：当子生成器执行 `return final_val` 时，解释器内部会自动抛出 `StopIteration(final_val)`；`yield from` 表达式会**自动拦截该异常并将 `exc.value`（即 `final_val`）作为整个 `yield from` 表达式的求值结果**赋给左侧变量。
+### `yield from` 子生成器委托
+
+如果用普通循环 `for item in subgen: yield item` 包装另一个生成器，只能单向转发产出值，无法把调用方的 `send()`、`throw()` 和 `close()` 传递给内层子生成器。PEP 380 引入的 `result = yield from subgen` 解决了这个问题：
+
+- **双向透传**：外部对委派生成器调用的 `next()`、`send()`、`throw()` 和 `close()`，由解释器直接转发给底层子生成器，委派生成器自身在此期间保持挂起。
+- **获取子生成器返回值**：子生成器执行 `return final_val` 时，解释器抛出 `StopIteration(final_val)`；`yield from` 自动捕获该异常，将 `exc.value` 作为整个 `yield from` 表达式的求值结果赋给左侧变量。
 
 ```python
 def sub_averager():
-    """子生成器：持续接收浮点数，收到 None 时通过 return 返回最终统计结果"""
     total = 0.0
     count = 0
     while True:
@@ -324,57 +394,72 @@ def sub_averager():
             break
         total += val
         count += 1
-    return total / count if count else 0.0  # 将结果封装进 StopIteration.value
+    return total / count if count else 0.0
+
 
 def delegating_collector(results: dict[str, float], key: str):
-    """委派生成器：透明转发 send() 数据，并直接用赋值语句接收子生成器的 return 值"""
     results[key] = yield from sub_averager()
+
 
 report: dict[str, float] = {}
 pipe = delegating_collector(report, "latency_ms")
-next(pipe)            # 预激，直达 sub_averager 的 yield
-pipe.send(12.0)       # 直接穿透给 sub_averager
+next(pipe)        # 预激，直达 sub_averager 的 yield
+pipe.send(12.0)
 pipe.send(18.0)
-
 try:
-    pipe.send(None)   # 触发 sub_averager 执行 return 15.0
+    pipe.send(None)  # 触发 sub_averager 返回 15.0
 except StopIteration:
     pass
 
-assert report == {"latency_ms": 15.0}
+print(report)
 ```
 
-此外，`yield from` 也是展开嵌套树或递归序列的最优雅工具：
+输出：
+
+```text
+{'latency_ms': 15.0}
+```
+
+对于单向遍历，`yield from` 同样适合递归展平嵌套结构：
 
 ```python
 from collections.abc import Iterable
 
-def flatten(items: Iterable):
-    for x in items:
-        if isinstance(x, Iterable) and not isinstance(x, (str, bytes)):
-            yield from flatten(x)
-        else:
-            yield x
 
-assert list(flatten([1, [2, (3, 4)], "ab"])) == [1, 2, 3, 4, "ab"]
+def flatten(items: Iterable):
+    for item in items:
+        if isinstance(item, Iterable) and not isinstance(item, (str, bytes)):
+            yield from flatten(item)
+        else:
+            yield item
+
+
+print(list(flatten([1, [2, (3, 4)], "ab"])))
 ```
 
-### 基于生成器构建常数级内存开销（`O(1)`）的流式数据处理管道（Pipeline）
+输出：
 
-借助生成器函数与生成器表达式 `(expr for x in stream)`，我们可以将复杂的数据清洗、过滤、转换和聚合拆解为多级**拉取式（Pull-driven）流式管道**。由于每一级都只在下游请求 `next()` 时按需处理单条记录，即使处理数十 GB 的日志文件，整个管道的内存占用也始终保持为常数级 `O(1)`：
+```text
+[1, 2, 3, 4, 'ab']
+```
+
+### 用生成器构建 `O(1)` 内存的流式管道
+
+把解析、过滤和转换写成串联的生成器函数或生成器表达式，每一级只在下游请求下一项时处理单条数据。即便输入是几十 GB 的日志文件，整个管道的内存占用也能保持在 `O(1)` 级别：
 
 ```python
 from collections.abc import Iterable, Iterator
 
+
 def parse_log_lines(lines: Iterable[str]) -> Iterator[tuple[str, int]]:
-    """第 1 级：解析原始日志行 'STATUS LATENCY_MS'"""
     for line in lines:
         status, latency = line.strip().split()
         yield status, int(latency)
 
-def filter_error_logs(records: Iterable[tuple[str, int]]) -> Iterator[int]:
-    """第 2 级：仅保留 5xx 错误状态的延迟数据"""
+
+def filter_error_latencies(records: Iterable[tuple[str, int]]) -> Iterator[int]:
     return (latency for status, latency in records if status.startswith("5"))
+
 
 raw_stream = [
     "200 15",
@@ -384,75 +469,80 @@ raw_stream = [
     "404 12",
 ]
 
-# 组装惰性管道：此时没有任何一行字符串被切分或计算
-pipeline = filter_error_logs(parse_log_lines(raw_stream))
-
-# 终端消费（Sink）：sum() 逐个拉取元素并在 O(1) 内存内完成聚合
-total_error_latency = sum(pipeline)
-assert total_error_latency == 360
+# 仅组装惰性管道，此时尚未切分任何字符串
+pipeline = filter_error_latencies(parse_log_lines(raw_stream))
+# 终端消费：sum() 逐项拉取并聚合
+print(sum(pipeline))
 ```
 
----
+输出：
 
-## 上下文管理协议（`with` 语句）
+```text
+360
+```
 
-### `with` 语句的设计初衷：确定性资源释放与替代繁琐的 `try ... finally`
+## 上下文管理器与退出路径 { #with }
 
-在涉及文件句柄、网络套接字、数据库连接、线程锁（`threading.Lock`）或临时修改全局状态（如 `decimal.localcontext()`）的场景中，依赖垃圾回收器（`__del__`）释放资源是不可靠的——尤其在 PyPy 等非引用计数实现或存在循环引用时，析构时机完全不确定。
+进入 `with` 语句时获取资源或设置状态，离开时确定性地执行退出逻辑。发生异常时，`__exit__` 返回真值才会抑制异常；大多数清理型管理器应返回假值（或不写返回值），让异常继续向上传播。
 
-在引入 `with` 语句（PEP 343）之前，开发者必须在每个调用处手写冗长且容易遗漏边界情况的 `try ... finally` 样板代码。**上下文管理协议（Context Management Protocol）**将“进入前置准备（Acquire）”与“离开确定性清理（Release）”封装进对象自身，确保无论代码块是正常执行完毕、中途 `return` / `break`，还是抛出未捕获异常，清理逻辑都**100% 确定性地立即执行**。
+### `with` 语句的生命周期
 
-### 上下文管理器协议生命周期：`__enter__(self)` 资源准备与 `as` 子句接收返回值
+文件句柄、网络套接字、线程锁或临时配置修改都需要及时释放，不能指望垃圾回收时的 `__del__`（存在循环引用或在 PyPy 等非引用计数实现下，析构时机不可控）。上下文管理协议（PEP 343）将资源的获取与释放绑定到对象自身的 `__enter__` 和 `__exit__` 方法中。
 
-任何同时实现了 `__enter__(self)` 和 `__exit__(self, exc_type, exc_val, exc_tb)` 方法的对象都是一个**上下文管理器（Context Manager）**。执行 `with expr as var:` 时的精确时序如下：
+执行 `with expr as var:` 时的精确步骤如下：
 
-1. 求值 `expr` 获取上下文管理器实例 `mgr`。
-2. 查找并暂存 `mgr.__exit__` 方法以备退出时调用。
-3. 调用 `value = mgr.__enter__()` 完成资源分配或状态初始化。
-4. 如果存在 `as var` 子句，**将 `__enter__()` 的返回值 `value`（注意：未必是 `mgr` 自身！）绑定到变量 `var`**。
-5. 执行 `with` 语句体内的代码块。
-6. 无论第 5 步以何种方式离开，调用 `mgr.__exit__(exc_type, exc_val, exc_tb)`。
+1. 求值 `expr`，得到上下文管理器对象 `mgr`。
+2. 查找并暂存 `mgr.__exit__`。
+3. 调用 `value = mgr.__enter__()` 完成资源准备。
+4. 如果存在 `as var` 子句，将 `__enter__()` 的返回值 `value`（未必是 `mgr` 自身）绑定到 `var`。
+5. 执行 `with` 语句体。
+6. 无论第 5 步是正常结束、中途 `return`/`break`，还是抛出异常，调用 `mgr.__exit__(exc_type, exc_val, exc_tb)`。
 
 ```python
 class TempConfigPatch:
-    """进入时临时覆盖配置字典，退出时无条件恢复原值"""
+    """进入时临时覆盖配置字典，退出时恢复原值。"""
+
     def __init__(self, config: dict[str, str], **overrides: str) -> None:
         self._config = config
         self._overrides = overrides
         self._backup: dict[str, str | None] = {}
 
     def __enter__(self) -> dict[str, str]:
-        for k, v in self._overrides.items():
-            self._backup[k] = self._config.get(k)
-            self._config[k] = v
-        # 返回被修改后的字典供 as 子句直接绑定使用
+        for key, value in self._overrides.items():
+            self._backup[key] = self._config.get(key)
+            self._config[key] = value
         return self._config
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        for k, old_v in self._backup.items():
-            if old_v is None:
-                self._config.pop(k, None)
+        for key, old_value in self._backup.items():
+            if old_value is None:
+                self._config.pop(key, None)
             else:
-                self._config[k] = old_v
-        return False  # 不压制异常
+                self._config[key] = old_value
+        return False
+
 
 app_cfg = {"ENV": "prod", "LOG_LEVEL": "INFO"}
-with TempConfigPatch(app_cfg, LOG_LEVEL="DEBUG", TRACE="1") as active_cfg:
-    assert active_cfg["LOG_LEVEL"] == "DEBUG"
-    assert active_cfg["TRACE"] == "1"
-
-# 离开 with 块后，配置已精确还原
-assert app_cfg == {"ENV": "prod", "LOG_LEVEL": "INFO"}
+with TempConfigPatch(app_cfg, LOG_LEVEL="DEBUG", TRACE="1") as active:
+    print("块内:", active)
+print("块外:", app_cfg)
 ```
 
-### `__exit__(self, exc_type, exc_val, exc_tb)`：退出清理、异常三元组传参与返回 `True` 压制（吞掉）异常的机制
+输出：
 
-`__exit__` 方法接收三个与 `sys.exc_info()` 一致的异常上下文参数，并通过其布尔返回值控制异常是否继续向外冒泡：
+```text
+块内: {'ENV': 'prod', 'LOG_LEVEL': 'DEBUG', 'TRACE': '1'}
+块外: {'ENV': 'prod', 'LOG_LEVEL': 'INFO'}
+```
 
-| 离开 `with` 块的原因 | `exc_type` | `exc_val` | `exc_tb` | `__exit__` 返回值的影响 |
+### `__exit__` 的异常参数与抑制机制
+
+`__exit__(self, exc_type, exc_val, exc_tb)` 接收的三个参数与 `sys.exc_info()` 一致，其返回值真假决定异常是否被吞掉：
+
+| 离开 `with` 块的方式 | `exc_type` | `exc_val` | `exc_tb` | `__exit__` 返回值的作用 |
 | :--- | :--- | :--- | :--- | :--- |
-| **正常结束**（或 `return` / `break` / `continue`） | `None` | `None` | `None` | 忽略返回值，正常继续执行后续代码 |
-| **语句块内抛出异常 `e`** | `type(e)`（异常类） | `e`（异常实例） | `<traceback>`（栈回溯对象） | 若返回 **真值（`True`）**，则**压制（吞掉）该异常**，程序从 `with` 块之后继续正常往下执行；若返回 **假值（`False` 或 `None`）**，异常在 `__exit__` 结束后继续向上冒泡 |
+| 正常结束（或 `return`/`break`/`continue`） | `None` | `None` | `None` | 忽略返回值，继续后续流程 |
+| 块内抛出异常 `e` | `type(e)` | `e` | `<traceback>` | 返回真值则抑制该异常，从 `with` 之后继续执行；返回假值（`False` 或 `None`）则继续向外传播异常 |
 
 ```python
 class SwallowZeroDivision:
@@ -465,22 +555,28 @@ class SwallowZeroDivision:
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if exc_type is not None and issubclass(exc_type, ZeroDivisionError):
             self.intercepted = exc_val
-            return True  # 返回 True：显式压制 ZeroDivisionError
-        return False     # 其他异常返回 False，继续正常向外抛出
+            return True   # 显式抑制 ZeroDivisionError
+        return False      # 其他异常继续向外抛出
+
 
 guard = SwallowZeroDivision()
 with guard:
-    _ = 100 / 0  # 异常被 __exit__ 拦截并吞掉，不会中断后续代码
+    _ = 100 / 0
 
-assert isinstance(guard.intercepted, ZeroDivisionError)
+print("已拦截:", type(guard.intercepted).__name__, guard.intercepted)
 ```
 
-!!! note "底层原理"
-    如果 `__exit__` 方法省略了 `return` 语句，Python 函数默认返回 `None`（布尔求值为 `False`），因此默认行为是**绝不吞掉任何异常**。只有在像 `contextlib.suppress` 这样明确以忽略特定异常为目标的上下文管理器中，才应当显式返回 `True`。
+输出：
 
-### Python 3.10+ 括号化多上下文管理器语法
+```text
+已拦截: ZeroDivisionError division by zero
+```
 
-当一个代码块需要同时管理多个资源（例如同时打开输入文件、输出文件和数据库连接）时，Python 3.10+ 原生支持使用**圆括号 `(...)` 包裹多行上下文管理器**，彻底告别了过去丑陋的反斜杠 `\` 续行符。多个管理器等价于由外向内层层嵌套，其 `__enter__` 按书写顺序正序执行，而 `__exit__` 则按**后进先出（LIFO）逆序执行**：
+若 `__exit__` 不写 `return` 语句，默认返回 `None`（布尔值为假），即默认不会吞掉异常。
+
+### 多上下文管理器与 LIFO 退出顺序
+
+Python 3.10+ 支持用圆括号将多个上下文管理器分多行书写，无需使用反斜杠 `\` 续行。多个管理器等价于由外到内嵌套：`__enter__` 按书写顺序正序执行，`__exit__` 按后进先出（LIFO）逆序执行。
 
 ```python
 import io
@@ -493,35 +589,37 @@ with (
         dst.write(line.upper())
     output = dst.getvalue()
 
-assert output == "LINE1\nLINE2"
-assert src.closed and dst.closed
+print(repr(output), src.closed, dst.closed)
 ```
 
-### `contextlib` 标准库精讲：`@contextmanager` 基于 `yield` 实现上下文管理器、`suppress`、`closing` 与 `ExitStack` 动态管理未知数量资源
+输出：
 
-标准库 `contextlib` 提供了丰富的工具，免去了为简单场景编写完整类的繁琐工作：
+```text
+'LINE1\nLINE2' True True
+```
 
-1. **`@contextlib.contextmanager`**：将包含**单次 `yield`** 的生成器函数直接转化为上下文管理器：
-    - `yield` 之前的代码充当 `__enter__`，`yield` 产出的值作为 `as` 子句的绑定目标；
-    - `yield` 之后的代码充当 `__exit__`；
-    - **关键机制**：若 `with` 块内发生异常，装饰器会通过 `gen.throw(exc)` 将该异常**在 `yield` 暂停处原地抛出**！因此，**必须使用 `try ... finally` 包裹 `yield`**，才能确保异常发生时清理代码依然执行。
-2. **`contextlib.suppress(*exceptions)`**：优雅地忽略指定的异常类型，比手写 `try ... except SomeError: pass` 语义更清晰。
-3. **`contextlib.closing(thing)`**：为那些只提供了 `.close()` 方法但未实现 `__enter__`/`__exit__` 的遗留对象自动补齐退出时的 `.close()` 调用。
-4. **`contextlib.ExitStack`**：维护一个后进先出（LIFO）的清理回调栈，专门解决**在运行期动态进入未知数量个上下文管理器**（如批量打开配置列表中的所有文件）或按条件注册清理动作的工程难题。
+### `contextlib` 常用工具
+
+标准库 `contextlib` 覆盖了大多数不需要手写完整类的场景：
+
+- **`@contextlib.contextmanager`**：将只含一次 `yield` 的生成器函数转为上下文管理器。`yield` 之前相当于 `__enter__`，`yield` 产出的值赋给 `as` 目标，`yield` 之后相当于 `__exit__`。当 `with` 块内发生异常时，装饰器会通过 `gen.throw(exc)` 在 `yield` 处抛出该异常，因此**清理代码必须放进 `try ... finally`**，否则异常发生时会跳过 `yield` 后面的收尾逻辑。
+- **`contextlib.suppress(*exceptions)`**：显式忽略指定异常，比手写 `try ... except SomeError: pass` 更直观。
+- **`contextlib.closing(thing)`**：为只提供 `.close()` 方法但未实现上下文协议的对象补齐退出清理。
+- **`contextlib.ExitStack`**：维护一个 LIFO 清理栈，用于在运行期动态进入不确定数量的上下文管理器（如批量打开配置文件列表），或通过 `stack.callback(fn, *args)` 注册清理回调。
 
 ```python
 from contextlib import ExitStack, contextmanager, suppress
 import io
 
-# 1. @contextmanager 标准范式：必须用 try...finally 守护 yield
+
 @contextmanager
 def tag_wrapper(name: str, buf: list[str]):
     buf.append(f"<{name}>")
     try:
         yield buf
     finally:
-        # 即使 with 块内抛出异常，finally 也能保证闭合标签被写入
         buf.append(f"</{name}>")
+
 
 events: list[str] = []
 with suppress(ValueError):
@@ -529,97 +627,93 @@ with suppress(ValueError):
         events.append("working")
         raise ValueError("abort")
 
-assert events == ["<tx>", "working", "</tx>"]
+print("events:", events)
 
-# 2. ExitStack：动态管理任意数量资源的生命周期
 streams_data = ["alpha", "beta", "gamma"]
 with ExitStack() as stack:
-    # 在循环中动态将每个 StringIO 压入 ExitStack 管理
     buffers = [stack.enter_context(io.StringIO(text)) for text in streams_data]
-    # 还可以注册任意清理回调函数（按 LIFO 逆序执行）
-    stack.callback(events.append, "all_streams_closed")
+    stack.callback(events.append, "all_closed")
     combined = "-".join(b.read() for b in buffers)
 
-assert combined == "alpha-beta-gamma"
-assert all(b.closed for b in buffers)
-assert events[-1] == "all_streams_closed"
+print("combined:", combined, "all_closed:", all(b.closed for b in buffers))
+print("last event:", events[-1])
 ```
 
----
+输出：
 
-## 原生协程与异步语法协议（`async` / `await`）
+```text
+events: ['<tx>', 'working', '</tx>']
+combined: alpha-beta-gamma all_closed: True
+last event: all_closed
+```
 
-### 从基于生成器的协程（`@types.coroutine`）演进到原生协程（`async def` 与 `coroutine` 对象）
+## 异步迭代与异步上下文 { #async-await }
 
-在 Python 3.4 引入 `asyncio` 初期，协程是借用生成器（`yield from`）实现的，导致“普通数据流生成器”与“异步协程”在语法和类型上极易混淆。为此，PEP 492（Python 3.5+）正式引入了 `async def` 与 `await` 关键字，确立了**原生协程（Native Coroutines）**体系：
+当获取下一项或进入/退出资源本身需要等待异步 I/O 时，使用对应的异步协议：`async for` 与 `async with`。普通生成器写在 `async def` 里并不会自动让出事件循环控制权。
 
-- 使用 `async def` 定义的函数称为**协程函数**，其代码对象带有 `CO_COROUTINE` 标志。
-- 调用协程函数返回的不是生成器，而是独立的**原生协程对象（`types.CoroutineType`）**。
-- 原生协程在底层依然复用了生成器的栈帧暂停/恢复机制（通过 `cr_frame` 保存状态，底层通过 `.send(None)` 驱动），但在类型层面与生成器严格隔离：原生协程**不是 `Iterator`**，不能对其调用 `next(coro)` 或将其直接放入同步 `for` 循环中。
-- 早期用于桥接生成器与原生协程的 `@asyncio.coroutine` 已在 Python 3.11 中彻底移除；如今仅保留底层的 `@types.coroutine` 供框架编写底层 Future 衔接器。
+### 生成器、原生协程与异步生成器
 
-| 特性对比 | 生成器对象（`def` + `yield`） | 原生协程对象（`async def`） | 异步生成器对象（`async def` + `yield`） |
+Python 3.5（PEP 492）引入 `async def` 与 `await`，将原生协程与数据流生成器在语法和类型上彻底分开（早期的 `@asyncio.coroutine` 已在 Python 3.11 移除，底层仅保留 `@types.coroutine` 供框架使用）。虽然三者在底层都复用堆上栈帧挂起与恢复的机制，但协议完全不同：
+
+| 对比维度 | 生成器（`def` + `yield`） | 原生协程（`async def`） | 异步生成器（`async def` + `yield`） |
 | :--- | :--- | :--- | :--- |
-| **创建方式** | 调用含 `yield` 的 `def` 函数 | 调用不含 `yield` 的 `async def` 函数 | 调用含 `yield` 的 `async def` 函数 |
-| **核心协议** | `Iterator`（`__iter__` + `__next__`） | `Awaitable` / `Coroutine`（`__await__`） | `AsyncIterator`（`__aiter__` + `__anext__`） |
-| **栈帧属性** | `gi_frame` | `cr_frame` | `ag_frame` |
-| **消费语法** | `for x in gen:` / `next(gen)` | `await coro` | `async for x in agen:` / `await anext(agen)` |
+| 代码标志 | `CO_GENERATOR` | `CO_COROUTINE` | `CO_ASYNC_GENERATOR` |
+| 核心协议 | `Iterator`（`__iter__` + `__next__`） | `Awaitable` / `Coroutine`（`__await__`） | `AsyncIterator`（`__aiter__` + `__anext__`） |
+| 栈帧属性 | `gi_frame` | `cr_frame` | `ag_frame` |
+| 消费方式 | `for` / `next(gen)` | `await coro` | `async for` / `await anext(agen)` |
 
-### 可等待对象协议（Awaitable）：协程（Coroutine）、任务（Task）、Future 与自定义 `__await__` 魔术方法
+### 可等待对象协议与 `await` 暂停点
 
-什么对象可以紧跟在 `await` 关键字后面？答案是由 `collections.abc.Awaitable` 定义的**可等待对象协议**：任何实现了 `__await__(self)` 方法（该方法必须返回一个迭代器）的对象都是 `Awaitable`。在标准异步编程中，可等待对象主要分为三大类：
+凡是实现了 `__await__(self)` 并返回迭代器的对象都满足 `collections.abc.Awaitable` 协议，可以跟在 `await` 后。日常异步编程中常见的可等待对象包括：
 
-1. **原生协程（`Coroutine`）**：调用 `async def` 函数产生的对象。注意，仅通过 `await coro` 等待一个协程只是以同步串行方式将其挂接到当前调用链上，**不会**自动将其调度为并发任务。
-2. **任务（`asyncio.Task`）**：对协程对象的并发调度封装（通过 `asyncio.create_task()` 或 Python 3.11+ `asyncio.TaskGroup.create_task()` 创建）。创建后立即注册到事件循环的就绪队列中，与其他任务并发交替执行。
-3. **期物（`asyncio.Future`）**：代表一个“尚未完成但未来会产生结果或异常”的底层占位容器（`Task` 是 `Future` 的子类）。
-4. **自定义 `Awaitable`**：任何实现了 `__await__(self)` 并返回迭代器的自定义类实例。
+1. **原生协程（`Coroutine`）**：调用 `async def` 函数得到。仅 `await coro` 会在当前协程内串行等待它完成，不会并发调度。
+2. **任务（`asyncio.Task`）**：通过 `asyncio.create_task()` 或 Python 3.11+ `asyncio.TaskGroup.create_task()` 创建，会立即注册到事件循环与其他任务并发运行。
+3. **期物（`asyncio.Future`）**：表示未来将产生结果或异常的底层占位对象（`Task` 是其子类）。
+4. **自定义 `Awaitable`**：自行实现 `__await__` 方法的类。
 
 ```python
 import asyncio
 from collections.abc import Awaitable
 
-class ImmediateValue:
-    """实现 __await__ 魔术方法的自定义 Awaitable 对象"""
+
+class ImmediateDouble:
     def __init__(self, value: int) -> None:
         self.value = value
 
     def __await__(self):
-        # 暂停一次控制权（yield None 给事件循环），随后通过 return 返回最终结果
-        yield
+        yield  # 向事件循环让出一次控制权
         return self.value * 2
 
-async def verify_awaitable() -> int:
-    obj = ImmediateValue(21)
-    assert isinstance(obj, Awaitable) is True
-    return await obj
 
-assert asyncio.run(verify_awaitable()) == 42
+async def run_awaitable() -> None:
+    obj = ImmediateDouble(21)
+    print(isinstance(obj, Awaitable), await obj)
+
+
+asyncio.run(run_awaitable())
 ```
 
-### `await` 表达式的暂停点语义：交还控制权给事件循环并等待底层可等待对象完成
+输出：
 
-在协作式多任务（Cooperative Multitasking）模型中，单线程事件循环（Event Loop）之所以能并发处理成千上万个网络连接，全靠 `await` 提供的**显式让出点（Suspension Point）**：
+```text
+True 42
+```
 
-- 当协程执行到 `result = await awaitable` 时，它在底层等价于对 `awaitable.__await__()` 返回的迭代器执行 `yield from`。
-- 如果底层 I/O 操作尚未就绪（例如等待 Socket 可读或定时器到期），底层的 `Future.__await__()` 会 `yield self`，将当前协程的栈帧一路挂起，并**把 CPU 控制权交还给事件循环**，让事件循环去驱动其他已就绪的 `Task`。
-- 一旦操作系统的 I/O 多路复用器（如 `epoll` / `kqueue`）通知事件循环该句柄已就绪，事件循环便调用 `future.set_result(data)`，并在下一轮调度中通过 `coro.send(None)` 唤醒原先挂起的协程，使其拿到 `result` 并从 `await` 表达式处无缝继续向下执行。
+在单线程事件循环的协作式多任务模型中，`await`、`async for` 和 `async with` 是协程唯一能主动让出 CPU 的挂起点。如果在 `async def` 中调用 `time.sleep()` 或同步网络库，会直接阻塞整个事件循环；这类阻塞调用应换成异步库，或通过 `await asyncio.to_thread(blocking_fn)` 交给工作线程执行。
 
-!!! warning "注意：`async def` 内严禁调用同步阻塞 I/O"
-    只有在遇到 `await`、`async for` 或 `async with` 时，协程才可能挂起并交出事件循环控制权。如果在 `async def` 内部调用了 `time.sleep(5)` 或 `requests.get()` 等传统同步阻塞函数，整个单线程事件循环将被彻底卡死 5 秒，期间所有其他并发任务均无法推进！应改用 `await asyncio.sleep(5)`、异步客户端库，或通过 `await asyncio.to_thread(blocking_fn)` 卸载到线程池。
+### 异步迭代协议：`async for`、`aiter` 与 `anext`
 
-### 异步迭代协议：`__aiter__`、`__anext__`、`StopAsyncIteration` 与 `async for` 循环
+当每次推进元素都需要 `await`（如异步数据库游标或 WebSocket 消息流）时，使用异步迭代协议：
 
-当迭代器每推进一个元素都需要执行异步 I/O 操作（如从异步数据库游标逐行拉取记录、从 WebSocket 持续接收消息帧）时，同步的 `__next__` 无法使用 `await`。为此 Python 提供了**异步迭代协议（Asynchronous Iteration Protocol）**：
-
-- **异步可迭代对象（`AsyncIterable`）**：实现 `__aiter__(self)`，必须**直接返回一个异步迭代器对象**（注意：`__aiter__` 本身是普通同步方法，不是 `async def`）。
-- **异步迭代器（`AsyncIterator`）**：同时实现 `__aiter__(self)`（返回 `self`）与 **`async def __anext__(self)`**（返回一个 `Awaitable`）。当元素耗尽时，必须抛出 **`StopAsyncIteration`**（与协程内部的 `StopIteration` 严格区分）。
-- **内置函数与语法**：Python 3.10+ 提供了内置函数 `aiter(async_iterable)` 与 `await anext(async_iterator[, default])`，并在 `async def` 内部支持 `async for` 循环以及异步推导式 `[x async for x in aiter_obj]`。
+- **异步可迭代对象（`AsyncIterable`）**：实现同步方法 `__aiter__(self)`，直接返回异步迭代器对象（注意：`__aiter__` 不能写成 `async def`）。
+- **异步迭代器（`AsyncIterator`）**：同时实现 `__aiter__(self)`（返回 `self`）和 `async def __anext__(self)`，元素耗尽时抛出 `StopAsyncIteration`。
+- Python 3.10+ 提供内置函数 `aiter()` 与 `anext(async_it, default)`，与同步版的 `iter()`/`next()` 一一对应。
 
 ```python
 import asyncio
 
+
 class AsyncCountdown:
-    """既可在 __anext__ 中执行 await，又支持 async for 的异步迭代器"""
     def __init__(self, start: int) -> None:
         self.current = start
 
@@ -629,224 +723,250 @@ class AsyncCountdown:
     async def __anext__(self) -> int:
         if self.current <= 0:
             raise StopAsyncIteration
-        await asyncio.sleep(0)  # 模拟异步 I/O 等待
-        val = self.current
+        await asyncio.sleep(0)
+        value = self.current
         self.current -= 1
-        return val
+        return value
 
-async def main() -> list[int]:
-    # 1. 使用内置 aiter() 和 anext()（Python 3.10+）
+
+async def main() -> None:
     it = aiter(AsyncCountdown(2))
-    first = await anext(it)
-    second = await anext(it)
-    eof = await anext(it, -1)
-    assert (first, second, eof) == (2, 1, -1)
+    print(await anext(it), await anext(it), await anext(it, -1))
+    values = [n * 10 async for n in AsyncCountdown(3)]
+    print(values)
 
-    # 2. 使用异步列表推导式（底层基于 async for）
-    return [n * 10 async for n in AsyncCountdown(3)]
 
-assert asyncio.run(main()) == [30, 20, 10]
+asyncio.run(main())
 ```
 
-### 异步上下文管理协议：`__aenter__`、`__aexit__`、`async with` 与 `@contextlib.asynccontextmanager`
+输出：
 
-同理，当资源的获取（如建立异步 TCP 连接、开启数据库事务）和释放（如发送关闭握手包、提交/回滚异步事务）本身需要 `await` 时，需要使用**异步上下文管理协议（`async with`）**：
+```text
+2 1 -1
+[30, 20, 10]
+```
 
-- 实现 **`async def __aenter__(self)`** 和 **`async def __aexit__(self, exc_type, exc_val, exc_tb)`**。这两个方法返回的都是 `Awaitable`，解释器在进入和离开 `async with` 块时会自动对它们执行 `await`。
-- 标准库同样提供了 **`@contextlib.asynccontextmanager`** 装饰器（可将包含 `yield` 的**异步生成器函数**直接转化为异步上下文管理器）以及 **`contextlib.AsyncExitStack`**。
+如果使用 `async def` + `yield` 编写了持有资源的异步生成器，且调用方可能中途 `break` 提前退出，建议用 Python 3.10+ 的 `contextlib.aclosing(agen)` 包裹，确保离开作用域时及时调用 `await agen.aclose()` 触发内部 `finally` 清理。
+
+### 异步上下文管理协议：`async with` 与 `asynccontextmanager`
+
+当资源的建立和释放本身需要异步 I/O（如异步连接池或数据库事务的 `BEGIN`/`COMMIT`/`ROLLBACK`）时，可实现 `async def __aenter__(self)` 与 `async def __aexit__(self, exc_type, exc_val, exc_tb)`，或直接使用 `@contextlib.asynccontextmanager` 与 `contextlib.AsyncExitStack`：
 
 ```python
 import asyncio
 from contextlib import asynccontextmanager
 
+
 @asynccontextmanager
 async def async_db_transaction(log: list[str]):
-    await asyncio.sleep(0)  # 模拟异步 BEGIN TRANSACTION
+    await asyncio.sleep(0)
     log.append("BEGIN")
     try:
         yield "tx_conn"
     except Exception:
-        await asyncio.sleep(0)  # 模拟异步 ROLLBACK
+        await asyncio.sleep(0)
         log.append("ROLLBACK")
         raise
     else:
-        await asyncio.sleep(0)  # 模拟异步 COMMIT
+        await asyncio.sleep(0)
         log.append("COMMIT")
     finally:
-        log.append("RELEASE_CONN")
+        log.append("RELEASE")
 
-async def run_tx_test() -> list[str]:
+
+async def run_transactions() -> None:
     history: list[str] = []
-    # 场景 1：正常提交
     async with async_db_transaction(history) as conn:
-        history.append(f"EXEC_ON_{conn}")
+        history.append(f"EXEC:{conn}")
 
-    # 场景 2：异常触发自动回滚
     try:
         async with async_db_transaction(history):
             raise RuntimeError("constraint violation")
     except RuntimeError:
         pass
-    return history
 
-expected = [
-    "BEGIN", "EXEC_ON_tx_conn", "COMMIT", "RELEASE_CONN",
-    "BEGIN", "ROLLBACK", "RELEASE_CONN",
-]
-assert asyncio.run(run_tx_test()) == expected
+    print(history)
+
+
+asyncio.run(run_transactions())
 ```
 
----
+输出：
 
-## 练习与实战
+```text
+['BEGIN', 'EXEC:tx_conn', 'COMMIT', 'RELEASE', 'BEGIN', 'ROLLBACK', 'RELEASE']
+```
 
-### 练习 1：实现支持重复遍历与惰性滑动窗口的可迭代容器 `SlidingWindow`
+## 习题
 
-请编写一个类 `SlidingWindow(iterable, size)`，满足以下工程要求：
+??? question "习题 1：实现支持重复遍历的惰性滑动窗口容器 `SlidingWindow`"
 
-1. 该对象是一个**可重复遍历的 `Iterable`**（假设传入的 `iterable` 本身也是可重复遍历的容器，如 `list` 或 `tuple`），但 `SlidingWindow` 实例自身**不能**是 `Iterator`（必须将容器与遍历游标分离）。
-2. 每次对其迭代时，惰性产出长度为 `size` 的连续滑动窗口元组（例如输入 `[1, 2, 3, 4]`，`size=2`，依次产出 `(1, 2)`、`(2, 3)`、`(3, 4)`）。
-3. 当输入元素总数小于 `size` 时，不产出任何元素；若 `size <= 0`，在初始化时抛出 `ValueError`。
+    编写一个类 `SlidingWindow[T](data: Iterable[T], size: int)`，满足以下要求：
 
-??? success "点击查看答案与解析"
-    **核心思路**：在 `SlidingWindow.__iter__` 中使用生成器函数（或 `collections.deque(maxlen=size)`）来充当每次遍历时创建的独立游标对象。利用 `deque(maxlen=size)` 可以在 `O(1)` 空间和时间内维护定长滑动窗口，无需对输入做整表复制。
+    1. 当 `data` 是可重复遍历的容器（如 `list`、`tuple`）时，`SlidingWindow` 实例也必须支持多次独立遍历，且它自身是 `Iterable` 而不是 `Iterator`。
+    2. 每次遍历时惰性产出长度为 `size` 的连续窗口元组，例如输入 `[10, 20, 30, 40]`、`size=3`，产出 `(10, 20, 30)` 和 `(20, 30, 40)`。
+    3. 当元素总数小于 `size` 时不产出任何元素；若 `size <= 0`，初始化时抛出 `ValueError`。
 
-    ```python
-    from collections import deque
-    from collections.abc import Iterable, Iterator
-    from typing import Generic, TypeVar
+    ??? note "参考解答"
 
-    T = TypeVar("T")
+        把 `__iter__` 实现为生成器函数即可天然实现容器与游标分离：每次调用 `iter(window)` 都会返回一个新的生成器对象。内部使用 `collections.deque(maxlen=size)` 可以在 `O(1)` 时间内滑动窗口，不需要复制整个输入序列。
 
-    class SlidingWindow(Generic[T]):
-        def __init__(self, data: Iterable[T], size: int) -> None:
-            if size <= 0:
-                raise ValueError("Window size must be positive")
-            self._data = data
-            self._size = size
+        ```python
+        from collections import deque
+        from collections.abc import Iterable, Iterator
 
-        def __iter__(self) -> Iterator[tuple[T, ...]]:
-            # 每次调用 __iter__ 都会创建一个全新的生成器游标对象
-            it = iter(self._data)
-            window: deque[T] = deque(maxlen=self._size)
 
-            # 先尝试填满第一个窗口
-            for _ in range(self._size):
-                try:
-                    window.append(next(it))
-                except StopIteration:
-                    return  # 元素总数不足 size，直接终止生成
+        class SlidingWindow[T]:
+            def __init__(self, data: Iterable[T], size: int) -> None:
+                if size <= 0:
+                    raise ValueError("size must be positive")
+                self._data = data
+                self._size = size
 
-            yield tuple(window)
-
-            # 后续每推进一个元素，deque 自动挤出最左侧旧元素
-            for item in it:
-                window.append(item)
+            def __iter__(self) -> Iterator[tuple[T, ...]]:
+                it = iter(self._data)
+                window: deque[T] = deque(maxlen=self._size)
+                for _ in range(self._size):
+                    try:
+                        window.append(next(it))
+                    except StopIteration:
+                        return
                 yield tuple(window)
+                for item in it:
+                    window.append(item)
+                    yield tuple(window)
 
-    # 验证容器与游标分离、边界情况与多次遍历
-    sw = SlidingWindow([10, 20, 30, 40], size=3)
-    assert isinstance(sw, Iterable) is True
-    assert isinstance(sw, Iterator) is False
 
-    assert list(sw) == [(10, 20, 30), (20, 30, 40)]
-    assert list(sw) == [(10, 20, 30), (20, 30, 40)]  # 第二次遍历依然完整
-    assert list(SlidingWindow([1, 2], size=5)) == []
-    ```
+        sw = SlidingWindow([10, 20, 30, 40], size=3)
+        print(isinstance(sw, Iterable), isinstance(sw, Iterator))
+        print(list(sw))
+        print(list(sw))
+        print(list(SlidingWindow([1, 2], size=5)))
+        ```
 
-### 练习 2：利用 `yield from` 与双向生成器实现带状态汇总的流式分块处理器
+        输出：
 
-请编写两个配合工作的生成器函数：
+        ```text
+        True False
+        [(10, 20, 30), (20, 30, 40)]
+        [(10, 20, 30), (20, 30, 40)]
+        []
+        ```
 
-1. 子生成器 `chunk_collector(size: int)`：通过 `val = yield` 持续接收外部 `send()` 进来的整数。每凑满 `size` 个整数，或者当收到 `None`（代表本轮结束信号）时，通过 `return tuple(buffer)` 返回当前收集到的元组并结束该子生成器。
-2. 委派生成器 `batch_router(size: int, output: list[tuple[int, ...]])`：在一个无限循环中使用 `batch = yield from chunk_collector(size)` 将外部 `send()` 的数据委托给子生成器，并将子生成器每次 `return` 的非空元组追加到 `output` 列表中。
+??? question "习题 2：用 `yield from` 组合子生成器收集定长批次"
 
-??? success "点击查看答案与解析"
-    **核心思路**：子生成器 `chunk_collector` 在收集满 `size` 个元素或收到 `None` 时直接 `return tuple(buf)`，触发 `StopIteration(tuple(buf))`。外层委派生成器 `batch_router` 通过 `batch = yield from chunk_collector(size)` 自动拆包获取该返回值，若非空则写入 `output`，随后进入下一轮 `while True` 开启新的子生成器。
+    编写两个配合使用的生成器函数：
 
-    ```python
-    from collections.abc import Generator
+    1. 子生成器 `chunk_collector(size: int)`：通过 `item = yield` 接收外部 `send()` 传入的整数。攒满 `size` 个整数或收到 `None`（冲刷信号）时，用 `return tuple(buf)` 返回当前批次并结束。
+    2. 委派生成器 `batch_router(size: int, output: list[tuple[int, ...]])`：在循环中通过 `batch = yield from chunk_collector(size)` 转发数据，并将子生成器返回的非空批次追加到 `output`。
 
-    def chunk_collector(size: int) -> Generator[None, int | None, tuple[int, ...]]:
-        buf: list[int] = []
-        while len(buf) < size:
-            item = yield
-            if item is None:
-                break
-            buf.append(item)
-        return tuple(buf)
+    ??? note "参考解答"
 
-    def batch_router(
-        size: int, output: list[tuple[int, ...]]
-    ) -> Generator[None, int | None, None]:
-        while True:
-            # yield from 打通 send 通道，并自动捕获子生成器 return 的元组
-            batch = yield from chunk_collector(size)
-            if batch:
-                output.append(batch)
+        `yield from` 会把调用方的 `send()` 直接转发给 `chunk_collector`，并在子生成器执行 `return` 时自动捕获 `StopIteration.value` 赋给 `batch`。
 
-    collected: list[tuple[int, ...]] = []
-    router = batch_router(3, collected)
-    next(router)  # 预激生成器
+        ```python
+        from collections.abc import Generator
 
-    for num in [1, 2, 3, 4, 5]:
-        router.send(num)
 
-    # 发送 None 强制刷出最后未满 3 个元素的尾块 (4, 5)
-    router.send(None)
-    router.close()
+        def chunk_collector(size: int) -> Generator[None, int | None, tuple[int, ...]]:
+            buf: list[int] = []
+            while len(buf) < size:
+                item = yield
+                if item is None:
+                    break
+                buf.append(item)
+            return tuple(buf)
 
-    assert collected == [(1, 2, 3), (4, 5)]
-    ```
 
-### 练习 3：基于 `@contextmanager` 与 `ExitStack` 实现原子性多字典事务回滚管理器
+        def batch_router(
+            size: int, output: list[tuple[int, ...]]
+        ) -> Generator[None, int | None, None]:
+            while True:
+                batch = yield from chunk_collector(size)
+                if batch:
+                    output.append(batch)
 
-请使用 `@contextlib.contextmanager` 编写一个上下文管理器 `atomic_dict_update(*dicts: dict)`：
 
-1. 支持同时传入任意数量个字典对象（例如 `with atomic_dict_update(d1, d2) as (m1, m2):`）。
-2. 如果 `with` 代码块正常执行完毕，所有对 `d1, d2, ...` 的原地修改均保留。
-3. 如果 `with` 代码块内部抛出了任何 `Exception`，则在退出时将**所有**传入字典的内容原地恢复（`clear()` 后 `update()` 回进入前的快照状态），并将原始异常继续向上抛出（不得吞掉异常）。
+        collected: list[tuple[int, ...]] = []
+        router = batch_router(3, collected)
+        next(router)
 
-??? success "点击查看答案与解析"
-    **核心思路**：在 `yield` 之前为每个传入的字典制作浅拷贝快照；使用 `try ... except Exception:` 捕获代码块内的业务异常，一旦捕获到异常，立即遍历所有目标字典并将其原地还原为快照数据，最后使用裸 `raise` 将原始异常原样重抛。
+        for num in [1, 2, 3, 4, 5]:
+            router.send(num)
+        router.send(None)
+        router.close()
 
-    ```python
-    from contextlib import contextmanager
-    from typing import Any
+        print(collected)
+        ```
 
-    @contextmanager
-    def atomic_dict_update(*dicts: dict[Any, Any]):
-        # __enter__ 阶段：保存所有字典的进入前快照
-        snapshots = [d.copy() for d in dicts]
+        输出：
+
+        ```text
+        [(1, 2, 3), (4, 5)]
+        ```
+
+??? question "习题 3：用 `@contextmanager` 实现多字典事务回滚管理器"
+
+    编写一个上下文管理器 `atomic_dict_update(*dicts)`：
+
+    1. 接收任意数量的字典对象，并在 `as` 子句中返回这些字典元组。
+    2. 若 `with` 代码块正常结束，保留所有原地修改。
+    3. 若块内抛出 `Exception`，将所有传入字典原地恢复到进入前的快照状态，并继续向外抛出原异常。
+
+    ??? note "参考解答"
+
+        进入时为每个字典保留浅拷贝快照；`try ... except Exception:` 捕获到异常后，依次 `clear()` 并 `update()` 还原原字典内容，再通过裸 `raise` 重抛原异常。
+
+        ```python
+        from contextlib import contextmanager
+        from typing import Any
+
+
+        @contextmanager
+        def atomic_dict_update(*dicts: dict[Any, Any]):
+            snapshots = [d.copy() for d in dicts]
+            try:
+                yield dicts
+            except Exception:
+                for target, snap in zip(dicts, snapshots, strict=True):
+                    target.clear()
+                    target.update(snap)
+                raise
+
+
+        user_db = {"alice": 100}
+        audit_db = {"tx_count": 1}
+
         try:
-            yield dicts
-        except Exception:
-            # __exit__ 异常分支：原地回滚所有字典状态
-            for target, snap in zip(dicts, snapshots, strict=True):
-                target.clear()
-                target.update(snap)
-            raise  # 必须原样重抛，不吞掉业务异常
+            with atomic_dict_update(user_db, audit_db) as (u, a):
+                u["alice"] -= 50
+                a["tx_count"] += 1
+                raise RuntimeError("network timeout")
+        except RuntimeError as exc:
+            print("捕获异常:", exc)
 
-    user_db = {"alice": 100}
-    audit_db = {"tx_count": 1}
+        print("回滚后:", user_db, audit_db)
 
-    # 1. 异常场景：两张表均回滚到初始状态
-    try:
         with atomic_dict_update(user_db, audit_db) as (u, a):
             u["alice"] -= 50
             a["tx_count"] += 1
-            raise RuntimeError("network timeout")
-    except RuntimeError:
-        pass
 
-    assert user_db == {"alice": 100}
-    assert audit_db == {"tx_count": 1}
+        print("提交后:", user_db, audit_db)
+        ```
 
-    # 2. 正常场景：修改成功提交
-    with atomic_dict_update(user_db, audit_db) as (u, a):
-        u["alice"] -= 50
-        a["tx_count"] += 1
+        输出：
 
-    assert user_db == {"alice": 50}
-    assert audit_db == {"tx_count": 2}
-    ```
+        ```text
+        捕获异常: network timeout
+        回滚后: {'alice': 100} {'tx_count': 1}
+        提交后: {'alice': 50} {'tx_count': 2}
+        ```
+
+## 参考资料
+
+- [Python 官方文档 — 迭代器类型与上下文管理器类型](https://docs.python.org/3/library/stdtypes.html#iterator-types)
+- [Python 官方文档 — `itertools` 为高效循环创建迭代器的函数](https://docs.python.org/3/library/itertools.html)
+- [Python 官方文档 — `contextlib` 上下文管理工具](https://docs.python.org/3/library/contextlib.html)
+- [PEP 342 — Coroutines via Enhanced Generators](https://peps.python.org/pep-0342/)
+- [PEP 380 — Syntax for Delegating to a Subgenerator (`yield from`)](https://peps.python.org/pep-0380/)
+- [PEP 492 — Coroutines with `async` and `await` syntax](https://peps.python.org/pep-0492/)

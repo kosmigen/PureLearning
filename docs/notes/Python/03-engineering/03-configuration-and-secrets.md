@@ -1,22 +1,10 @@
-# 应用配置分层与密钥安全管理
+# 应用配置与密钥管理
 
-当一个 Python 服务从本地开发机走向预发（Staging）和生产环境（Production），代码里的数据库地址、对象存储桶、重试超时、日志级别和第三方 API 密钥都会随之变化。如果缺乏系统化的配置架构，项目很快就会退化成三类高危现场：
+本文介绍 Python 应用中配置与代码的边界划分、多层配置来源的覆盖规则、启动时类型转换与校验、本地 `.env` 文件规范，以及运行期和版本控制中的密钥保护。标准库示例基于 Python 3.14（兼容 Python 3.12+），声明式强类型配置一节依赖第三方包 `pydantic-settings`。
 
-- 代码里充斥 `if env == "prod": ... elif env == "dev": ...` 的硬编码分支；
-- 四十个模块里零散写着 `os.getenv("DB_PORT")`，某个变量名拼错直到凌晨三点触发冷门分支才线上爆炸；
-- 数据库密码或访问令牌被随手打印到日志、捕获进异常栈，甚至被误提交进 Git 历史。
+## 配置与代码的边界 { #12-factor-app }
 
-本节围绕 **12-Factor 配置原则、工业级多层优先级、启动期快速失败与强类型校验、`.env` 边界以及密钥全生命周期防泄露**，构建一套可直接复用到生产环境的配置治理体系。
-
----
-
-## 12-Factor App 配置分离原则：一份产物，多处部署
-
-[The Twelve-Factor App](https://12factor.net/config) 第三条确立了现代云原生应用最核心的配置铁律：**严格分离配置与代码（Strict separation of config from code）**。
-
-它的检验标准极其简单粗暴：**如果今天把你的代码仓库立刻开源（设为 Public），是否会泄露任何内部密钥、数据库密码或环境拓扑？如果答案是“会”，说明你的配置和代码还没有彻底解耦。**
-
-### 同一份不可变产物跨越全环境
+依据 Twelve-Factor App 的配置原则，构建产物本身不应绑定具体部署环境。CI 构建出的同一个 Wheel 或容器镜像，在开发、预发和生产环境中应保持字节级一致；各环境之间的连接地址、超时阈值、并发数和功能开关全部作为外部配置在启动时注入。
 
 ```mermaid
 flowchart LR
@@ -25,37 +13,80 @@ flowchart LR
     Build --> Prod["Prod 环境\n注入生产配置与 Secret"]
 ```
 
-- **反模式（环境名分支硬编码）**：在代码里维护 `dev_config.py`、`staging_config.py`、`prod_config.py`，靠 `if ENV == "prod":` 切换连接串。一旦新增一个 `qa`、`eu-prod` 或临时压测环境，你竟然得**改代码、重新打包发布**！
-- **正模式（正交独立配置项）**：构建出来的同一个 Wheel 或 Docker 镜像在 `dev`、`staging`、`prod` 中**字节级完全一致**。环境差异全部拆解为相互正交的独立开关（如 `DATABASE_URL`、`LOG_LEVEL`、`HTTP_TIMEOUT_SEC`、`ENABLE_TLS`），在部署启动时由外部运行环境注入。
+如果把环境差异写成 `dev_config.py`、`prod_config.py`，再用 `if ENV == "prod":` 分支切换，每新增一个 `qa`、区域集群或临时压测环境，都不得不修改代码并重新构建发布。更稳妥的做法是将环境差异拆解为彼此独立、正交的配置项（如 `DATABASE_URL`、`LOG_LEVEL`、`HTTP_TIMEOUT_SEC`、`ENABLE_TLS`），由部署环境分别赋值。
 
-### 什么属于代码常量，什么属于运行期配置？
+在模块设计上，配置读取应集中在程序入口，业务函数和类只接收已校验的参数或配置对象，而不在内部直接读取 `os.environ`。这样业务代码不依赖进程全局状态，单元测试也不必反复修改环境变量。
 
-| 归类 | 典型示例 | 存放位置 |
+实际项目中可按是否随部署环境变化、是否包含敏感信息，将参数划分为三类：
+
+| 类别 | 典型内容 | 存放位置 |
 | :--- | :--- | :--- |
-| **代码内常量（不随部署环境改变）** | 协议状态码、算法数学常数、业务状态机枚举、API 路由结构 | Python 源码模块（如 `constants.py`、`Enum`） |
-| **结构化非敏感配置（随环境或策略变化）** | 监听端口、日志级别、超时秒数、连接池上限、上游域名、功能灰度开关 | 环境变量 / `config.toml` / 启动参数 |
-| **敏感凭证与密钥（严禁入库）** | 数据库密码、JWT 签名密钥、第三方 API Key、TLS 私钥、Webhook Secret | 运行期密钥注入（K8s Secret / Vault / Cloudflare Secrets）或本地被忽略的 `.env` |
+| 代码内常量 | 协议状态码、算法常数、业务状态枚举、路由结构 | Python 源码（如 `constants.py`、`Enum`） |
+| 非敏感运行期配置 | 监听端口、日志级别、超时秒数、连接池上限、上游域名、功能开关 | 环境变量、`config.toml`、命令行参数 |
+| 敏感凭据与密钥 | 数据库密码、JWT 签名密钥、第三方 API Key、TLS 私钥、Webhook Secret | 平台密钥系统（K8s Secret / Vault / 云密钥管理）或本地未入库的 `.env` |
 
----
+## 多层配置来源与覆盖顺序 { #_4 }
 
-## 工业级多层配置优先级金字塔
+### 区分缺席、`0` 与空字符串
 
-真实工程往往不是单一配置源，而是**多层配置源按确定优先级逐层覆盖合并**。行业通用且最符合直觉的优先级金字塔（从高到低）如下：
+环境变量读出来总是字符串，命令行参数可能未传入，配置文件也可能显式写着 `0` 或 `False`。合并多层配置时，必须用 `is not None` 判断参数是否出现，不能用 `cli or env_val or file_val` 这种布尔短路写法，否则合法的 `0` 或 `False` 会被当成假值而错误回退到低优先级来源。
+
+```python
+from collections.abc import Mapping
+
+
+def resolve_timeout(
+    file_config: Mapping[str, int],
+    env: Mapping[str, str],
+    cli: int | None,
+) -> tuple[int, str]:
+    candidates: list[tuple[str, int | str | None]] = [
+        ("命令行", cli),
+        ("环境变量", env.get("APP_TIMEOUT")),
+        ("配置文件", file_config.get("timeout")),
+        ("默认值", 5),
+    ]
+    for source, raw in candidates:
+        if raw is not None and raw != "":
+            seconds = int(raw)
+            if not 0 <= seconds <= 60:
+                raise ValueError(f"{source}中的超时超出范围: {seconds}")
+            return seconds, source
+    raise ValueError("未能解析超时配置")
+
+
+print(resolve_timeout({"timeout": 10}, {"APP_TIMEOUT": "3"}, None))
+print(resolve_timeout({"timeout": 10}, {"APP_TIMEOUT": "3"}, 0))
+print(resolve_timeout({"timeout": 10}, {"APP_TIMEOUT": ""}, None))
+```
+
+输出：
+
+```text
+(3, '环境变量')
+(0, '命令行')
+(10, '配置文件')
+```
+
+这里同时明确了空字符串的语义：`APP_TIMEOUT=""` 视为未设置并继续回退。不同应用也可以约定空字符串表示“显式清空”或直接作为非法值报错，关键是在入口代码里写清楚，不留给隐式转换。另外，程序可以在启动日志中打印非敏感配置的生效来源，但对密钥字段只记录来源或“已配置”，不要输出原值。
+
+### 五层配置优先级
+
+中大型服务通常同时存在配置文件、环境变量和启动参数。常见且符合直觉的覆盖顺序从高到低为：
 
 ```mermaid
 flowchart TB
-    L1["1. 命令行参数（CLI Flags）—— 最高优先级\n例如 --port 9000 --log-level DEBUG"]
+    L1["1. 命令行参数（CLI Flags）— 最高优先级\n例如 --port 9000 --log-level DEBUG"]
     L2["2. 进程环境变量（os.environ）\n由容器编排 / systemd / CI / Shell 注入"]
-    L3["3. 本地 .env 文件（仅限开发环境）\n提升本地开发效率，绝不覆盖已存在的真实环境变量"]
-    L4["4. 结构化配置文件（config.toml / YAML）\n承载复杂嵌套的非敏感策略（路由表、重试阶梯）"]
-    L5["5. 代码内安全默认值（Safe Defaults）—— 最低优先级\n仅用于本地安全启动，绝不放生产连接串或弱密钥"]
+    L3["3. 本地 .env 文件（仅开发环境）\n提升本地效率，不覆盖已有真实环境变量"]
+    L4["4. 结构化配置文件（config.toml / YAML）\n承载复杂嵌套的非敏感策略"]
+    L5["5. 代码内安全默认值 — 最低优先级\n仅用于本地启动，不存放生产连接串或弱密钥"]
     L1 --> L2 --> L3 --> L4 --> L5
 ```
 
-!!! warning "关键覆盖顺序：`os.environ` 必须高于 `.env`"
-    在加载本地 `.env` 文件时，**默认绝不要覆盖进程里已经存在的真实环境变量**（即 `override=False`）。这样即使容器里不小心残留了某个 `.env` 文件，运维平台或命令行临时传入的 `LOG_LEVEL=DEBUG uv run app` 也总能可靠生效。
+> 加载本地 `.env` 文件时，默认不要覆盖进程里已经存在的真实环境变量（即 `override=False`）。这样即便容器里意外残留了 `.env`，部署平台注入的配置或命令行临时指定的 `APP_LOG_LEVEL=DEBUG` 依然优先生效。
 
-下面用纯标准库（`tomllib` + `argparse` + `os.environ`）实现一个完整的多层配置合并器，清晰展示 5 层来源的精确覆盖链：
+下面仅使用 Python 3.11+ 标准库 `tomllib`、`argparse` 和 `dataclasses` 实现一个 5 层配置合并器：
 
 ```python
 import argparse
@@ -65,7 +96,7 @@ from dataclasses import dataclass
 
 
 def parse_dotenv(text: str) -> dict[str, str]:
-    """极简 .env 解析器：忽略空行与注释，剥离首尾匹配引号。"""
+    """解析极简 .env 文本：跳过空行和注释，去除首尾成对引号。"""
     result: dict[str, str] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -95,38 +126,39 @@ def load_layered_config(
     environ: Mapping[str, str] | None = None,
     argv: Sequence[str] | None = None,
 ) -> ServerConfig:
-    # 第 5 层：代码内安全默认值
-    merged: dict[str, object] = {
-        "host": "127.0.0.1",
-        "port": 8000,
-        "log_level": "INFO",
-        "workers": 2,
-    }
+    # 第 5 层：安全默认值
+    host = "127.0.0.1"
+    port = 8000
+    log_level = "INFO"
+    workers = 2
 
     # 第 4 层：结构化配置文件 config.toml
     if toml_text:
         server_tbl = tomllib.loads(toml_text).get("server", {})
-        for field in ("host", "port", "log_level", "workers"):
-            if field in server_tbl:
-                merged[field] = server_tbl[field]
+        if "host" in server_tbl:
+            host = str(server_tbl["host"])
+        if "port" in server_tbl:
+            port = int(server_tbl["port"])
+        if "log_level" in server_tbl:
+            log_level = str(server_tbl["log_level"])
+        if "workers" in server_tbl:
+            workers = int(server_tbl["workers"])
 
-    # 第 3 层：本地 .env 文件（仅补充，后面会被第 2 层真实环境变量覆盖）
+    # 第 3 层：本地 .env；第 2 层：进程真实环境变量覆盖 .env
     env_layer = parse_dotenv(dotenv_text)
-    # 第 2 层：进程真实环境变量（覆盖 .env）
     if environ:
         env_layer.update(environ)
 
-    env_map = {
-        "APP_HOST": ("host", str),
-        "APP_PORT": ("port", int),
-        "APP_LOG_LEVEL": ("log_level", str),
-        "APP_WORKERS": ("workers", int),
-    }
-    for env_key, (field, caster) in env_map.items():
-        if env_key in env_layer and env_layer[env_key] != "":
-            merged[field] = caster(env_layer[env_key])
+    if env_layer.get("APP_HOST"):
+        host = env_layer["APP_HOST"]
+    if env_layer.get("APP_PORT"):
+        port = int(env_layer["APP_PORT"])
+    if env_layer.get("APP_LOG_LEVEL"):
+        log_level = env_layer["APP_LOG_LEVEL"]
+    if env_layer.get("APP_WORKERS"):
+        workers = int(env_layer["APP_WORKERS"])
 
-    # 第 1 层：命令行参数（最高优先级，仅覆盖用户显式传入的选项）
+    # 第 1 层：命令行参数（仅覆盖显式传入的选项）
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
@@ -134,58 +166,65 @@ def load_layered_config(
     parser.add_argument("--workers", type=int)
     cli_ns = parser.parse_args(argv if argv is not None else [])
 
-    for field in ("host", "port", "log_level", "workers"):
-        cli_val = getattr(cli_ns, field)
-        if cli_val is not None:
-            merged[field] = cli_val
+    if cli_ns.host is not None:
+        host = cli_ns.host
+    if cli_ns.port is not None:
+        port = cli_ns.port
+    if cli_ns.log_level is not None:
+        log_level = cli_ns.log_level
+    if cli_ns.workers is not None:
+        workers = cli_ns.workers
 
     return ServerConfig(
-        host=str(merged["host"]),
-        port=int(merged["port"]),  # type: ignore[arg-type]
-        log_level=str(merged["log_level"]).upper(),
-        workers=int(merged["workers"]),  # type: ignore[arg-type]
+        host=host,
+        port=port,
+        log_level=log_level.upper(),
+        workers=workers,
     )
 
 
 cfg = load_layered_config(
     toml_text='[server]\nhost = "0.0.0.0"\nport = 8080\nworkers = 4\n',
     dotenv_text='APP_PORT=8100\nAPP_LOG_LEVEL="warning"\n',
-    environ={"APP_PORT": "9000"},  # 真实环境变量击败 .env 的 8100
-    argv=["--log-level", "debug"],  # CLI 击败 .env 的 warning
+    environ={"APP_PORT": "9000"},
+    argv=["--log-level", "debug"],
 )
-assert cfg == ServerConfig(host="0.0.0.0", port=9000, log_level="DEBUG", workers=4)
+print(cfg)
 ```
 
----
+输出：
 
-## 启动期“快速失败（Fail-Fast）”与强类型配置模型
+```text
+ServerConfig(host='0.0.0.0', port=9000, log_level='DEBUG', workers=4)
+```
 
-### 为什么到处散落 `os.getenv()` 是定时炸弹？
+可以看到：`host` 与 `workers` 沿用 TOML 配置文件，`port` 由进程环境变量覆盖 `.env` 中的 `8100`，`log_level` 则由命令行参数覆盖 `.env` 中的 `warning`。
+
+## 启动时校验与强类型建模 { #fail-fast }
+
+### 分散调用 `os.getenv()` 的问题
+
+在各个业务模块里直接调用 `os.getenv()` 会带来三类典型问题：
+
+1. **错误延迟暴露**：缺少必填变量或拼错键名（例如把 `SMTP_HOST` 写成 `SMPT_HOST`）在进程启动与健康检查阶段不会报错，直到低频业务路径执行时才触发异常。
+2. **字符串弱类型陷阱**：环境变量的值始终是字符串。Python 中任何非空字符串的布尔值都是 `True`，因此 `bool(os.getenv("SMTP_TLS", "false"))` 永远得到 `True`。
+3. **测试隔离困难**：函数隐式依赖全局 `os.environ`，多个测试并发运行时容易互相污染。
 
 ```python
-# 反面教材：千万不要把 os.getenv 散落在各个业务模块里！
-import os
-
-
-def send_invoice_email():
-    # 隐患 1：拼错了变量名（SMPT -> SMTP），平时不触发，发账单时才炸！
-    host = os.getenv("SMPT_HOST")
-    # 隐患 2：os.getenv 永远返回 str | None，忘记转 int 或 bool("false") 恒为 True！
-    port = os.getenv("SMTP_PORT", "587")
-    use_tls = bool(os.getenv("SMTP_TLS", "false"))  # BUG: bool("false") == True!
+print(bool("false"), bool("0"), bool(""))
 ```
 
-上述反模式有三大顽疾：
+输出：
 
-1. **延迟引爆**：缺失必填项或拼写错误不会在进程启动部署健康检查时暴露，而是在业务低频路径执行时把线上请求打挂。
-2. **弱类型陷阱**：环境变量本质全都是字符串，最经典的坑就是 **`bool("false")` 和 `bool("0")` 在 Python 中求值都是 `True`**（任何非空字符串皆为真值）。
-3. **测试困难**：全局散落的 `os.environ` 隐式依赖使单元测试难以并行隔离。
+```text
+True True False
+```
 
-**正确架构（Fail-Fast + 不可变强类型 + 依赖注入）**：在程序启动的唯一入口（Composition Root）一次性完成所有配置项的读取、类型转换、约束校验与冻结（`frozen=True`），**只要缺少任意必填项或格式非法，启动阶段立刻抛出明确汇总错误并退出**；通过校验后，将不可变的 `Settings` 对象显式传给需要它的业务服务。
+对应的工程做法是 **Fail-Fast + 不可变强类型对象**：在程序启动入口一次性读取全部配置，完成类型解析、范围检查与跨字段约束校验，并汇总报错后立刻退出；通过校验后将 `frozen=True` 的配置对象传递给各业务组件。
 
-### 方案一：零第三方依赖的标准库强类型方案（`dataclass(frozen=True)`）
+### 零依赖标准库方案
 
-对于极简 CLI、基础设施工具或追求零第三方依赖的库，用标准库 `dataclass(frozen=True, slots=True)` 配合严格的布尔/范围校验与脱敏包装类即可写出非常健壮的配置层：
+对于轻量级 CLI、基础脚本或希望保持零第三方依赖的项目，可以使用 `dataclass(frozen=True, slots=True)` 配合严格的布尔解析函数和自定义 `Secret` 包装类：
 
 ```python
 from collections.abc import Mapping
@@ -194,7 +233,7 @@ from urllib.parse import urlsplit
 
 
 class Secret:
-    """零依赖敏感字符串包装器：防止 repr/str 意外将明文打印到日志与异常栈。"""
+    """敏感字符串包装类：屏蔽 str/repr 中的明文，避免意外打印到日志。"""
 
     __slots__ = ("_value",)
 
@@ -204,7 +243,7 @@ class Secret:
         self._value = value
 
     def reveal(self) -> str:
-        """仅在真正传递给数据库驱动或认证头的最边缘位置显式解包。"""
+        """仅在传递给数据库驱动或请求头的最外层显式解包。"""
         return self._value
 
     def __repr__(self) -> str:
@@ -220,7 +259,7 @@ def parse_strict_bool(raw: str, *, key: str) -> bool:
         return True
     if normalized in {"0", "false", "no", "off"}:
         return False
-    raise ValueError(f"{key} must be a boolean (true/false/1/0), got {raw!r}")
+    raise ValueError(f"{key} 必须是布尔值 (true/false/1/0)，收到 {raw!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,15 +276,16 @@ class AppSettings:
 
         env_name = env_map.get("APP_ENV", "dev").strip().lower()
         if env_name not in {"dev", "staging", "prod"}:
-            errors.append(f"APP_ENV must be dev/staging/prod, got {env_name!r}")
+            errors.append(f"APP_ENV 必须是 dev/staging/prod，收到 {env_name!r}")
 
+        raw_port = env_map.get("APP_PORT", "8000")
         try:
-            port = int(env_map.get("APP_PORT", "8000"))
-            if not (1 <= port <= 65535):
-                errors.append(f"APP_PORT out of range 1..65535: {port}")
+            port = int(raw_port)
+            if not 1 <= port <= 65535:
+                errors.append(f"APP_PORT 超出合法范围 1..65535: {port}")
         except ValueError:
             port = 0
-            errors.append(f"APP_PORT must be an integer, got {env_map.get('APP_PORT')!r}")
+            errors.append(f"APP_PORT 必须是整数，收到 {raw_port!r}")
 
         try:
             debug = parse_strict_bool(env_map.get("APP_DEBUG", "false"), key="APP_DEBUG")
@@ -255,20 +295,21 @@ class AppSettings:
 
         database_url = env_map.get("APP_DATABASE_URL", "").strip()
         if not database_url:
-            errors.append("APP_DATABASE_URL is required")
+            errors.append("缺少必填项 APP_DATABASE_URL")
         elif urlsplit(database_url).scheme not in {"postgresql", "sqlite", "mysql"}:
-            errors.append(f"APP_DATABASE_URL has unsupported scheme: {urlsplit(database_url).scheme!r}")
+            scheme = urlsplit(database_url).scheme
+            errors.append(f"APP_DATABASE_URL 协议不受支持: {scheme!r}")
 
         raw_key = env_map.get("APP_API_KEY", "").strip()
         if not raw_key:
-            errors.append("APP_API_KEY is required")
+            errors.append("缺少必填项 APP_API_KEY")
 
-        # 跨字段安全护栏：生产环境严禁开启 debug 模式
+        # 跨字段约束：生产环境不允许开启 debug
         if env_name == "prod" and debug:
-            errors.append("APP_DEBUG cannot be true when APP_ENV=prod")
+            errors.append("APP_ENV=prod 时 APP_DEBUG 不能为 true")
 
         if errors:
-            raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
+            raise ValueError("配置校验失败:\n- " + "\n- ".join(errors))
 
         return cls(
             env=env_name,
@@ -279,41 +320,44 @@ class AppSettings:
         )
 
 
-# 1. 合法配置：快速通过并自动脱敏
 ok = AppSettings.from_environ(
     {
         "APP_ENV": "prod",
         "APP_PORT": "8080",
         "APP_DEBUG": "false",
         "APP_DATABASE_URL": "postgresql://app@db.internal:5432/prod",
-        "APP_API_KEY": "sk-live-super-secret-999",
+        "APP_API_KEY": "sk-live-example-999",
     }
 )
-assert ok.debug is False
-assert ok.api_key.reveal() == "sk-live-super-secret-999"
-assert "super-secret" not in repr(ok)
-assert "super-secret" not in str(ok.api_key)
+print(ok)
+print("解包密钥:", ok.api_key.reveal())
 
-# 2. 非法配置：启动期一次性暴露全部问题（Fail-Fast）
 try:
     AppSettings.from_environ({"APP_ENV": "prod", "APP_DEBUG": "true", "APP_PORT": "abc"})
 except ValueError as exc:
-    msg = str(exc)
-    assert "APP_PORT" in msg and "APP_DATABASE_URL" in msg and "APP_API_KEY" in msg
-    assert "APP_DEBUG cannot be true" in msg
-else:
-    raise AssertionError("Expected ValueError for invalid settings")
+    print(exc)
 ```
 
-### 方案二：现代 Python 生态主力 `pydantic-settings`（`BaseSettings`）
+输出：
 
-在中大型 Web 服务（FastAPI / Starlette / Worker）中，手工编写几十个字段的解析与嵌套映射较为繁琐。社区最主流的标准方案是 **`pydantic-settings`**（独立安装：`uv add pydantic-settings`），它基于 Pydantic v2 提供开箱即用的环境变量绑定、嵌套前缀映射、`.env` 加载、自动类型转换、`SecretStr` 脱敏与跨字段校验：
+```text
+AppSettings(env='prod', port=8080, debug=False, database_url='postgresql://app@db.internal:5432/prod', api_key=Secret('**********'))
+解包密钥: sk-live-example-999
+配置校验失败:
+- APP_PORT 必须是整数，收到 'abc'
+- 缺少必填项 APP_DATABASE_URL
+- 缺少必填项 APP_API_KEY
+- APP_ENV=prod 时 APP_DEBUG 不能为 true
+```
 
-!!! note "第三方依赖说明"
-    以下代码片段依赖第三方包 **`pydantic-settings`**（可通过 `uv add pydantic-settings` 安装），展示其在真实生产项目中的标准写法。
+一次性收集并输出所有配置错误，比每修一个再重启看下一个报错高效得多。
+
+### 声明式方案：`pydantic-settings`
+
+当 Web 服务或后台 Worker 的配置字段达到数十个，且包含多层嵌套结构时，手工编写解析逻辑会迅速膨胀。现代 Python 项目普遍使用基于 Pydantic v2 的 `pydantic-settings`（安装命令：`uv add pydantic-settings`），它内置环境变量前缀映射、嵌套分隔符、`.env` 读取、`SecretStr` 脱敏与跨字段校验：
 
 ```python
-# 需要安装第三方库：uv add pydantic-settings
+# 需安装第三方依赖：uv add pydantic-settings
 from typing import Literal
 
 from pydantic import BaseModel, Field, SecretStr, model_validator
@@ -325,18 +369,18 @@ class DatabaseSettings(BaseModel):
     port: int = Field(default=5432, ge=1, le=65535)
     name: str = "app"
     user: str = "postgres"
-    password: SecretStr  # 自动脱敏：repr()/str()/model_dump_json() 均显示为 '**********'
+    password: SecretStr  # repr / str / model_dump_json 均输出 '**********'
     ssl_mode: Literal["disable", "require", "verify-full"] = "require"
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="APP_",               # 仅读取 APP_ 前缀的环境变量，避免与系统变量冲突
-        env_nested_delimiter="__",       # 用双下划线映射嵌套模型：APP_DB__HOST -> settings.db.host
-        env_file=".env",                 # 本地存在 .env 时自动读取；真实 os.environ 始终优先于 .env
+        env_prefix="APP_",          # 只读取 APP_ 前缀，避免与系统环境变量重名
+        env_nested_delimiter="__",  # APP_DB__HOST 映射到 settings.db.host
+        env_file=".env",            # 存在 .env 时自动加载，真实 os.environ 始终优先
         env_file_encoding="utf-8",
-        extra="ignore",                  # 忽略 .env 中未声明的杂项变量（严格模式可设为 "forbid"）
-        frozen=True,                     # 启动加载后彻底不可变，防止运行期被意外篡改
+        extra="ignore",             # 忽略未声明的杂项变量；严格场景可设为 "forbid"
+        frozen=True,                # 实例化后禁止修改
     )
 
     env: Literal["dev", "staging", "prod"] = "dev"
@@ -346,16 +390,16 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr
 
     @model_validator(mode="after")
-    def enforce_production_guardrails(self) -> "Settings":
+    def enforce_production_rules(self) -> "Settings":
         if self.env == "prod":
             if self.debug:
-                raise ValueError("debug must be False in production")
+                raise ValueError("生产环境 debug 必须为 False")
             if self.db.ssl_mode == "disable":
-                raise ValueError("db.ssl_mode cannot be 'disable' in production")
+                raise ValueError("生产环境 db.ssl_mode 不能为 disable")
         return self
 
 
-# 对应需要注入的环境变量示例：
+# 运行时所需环境变量示例：
 # APP_ENV=prod
 # APP_DB__HOST=db.internal
 # APP_DB__PORT=5432
@@ -363,77 +407,75 @@ class Settings(BaseSettings):
 # APP_JWT_SECRET=real-jwt-signing-key
 #
 # settings = Settings()
-# raw_pwd = settings.db.password.get_secret_value()  # 仅在建立连接的最边缘位置显式取出明文
+# raw_pwd = settings.db.password.get_secret_value()
 ```
 
-`pydantic-settings` 还内置支持 **`secrets_dir="/run/secrets"`**：在 Docker Swarm 或 Kubernetes 中通过加密卷把密钥挂载为独立文件（例如 `/run/secrets/app_jwt_secret`）时，无需将密钥暴露在进程环境变量里，即可自动读取进强类型字段！
+`pydantic-settings` 还支持 `secrets_dir="/run/secrets"`，可直接读取 Docker Secrets 或 Kubernetes CSI 卷挂载的独立密钥文件，不需要把明文塞进进程环境变量。
 
----
+## 本地环境文件与平台注入 { #env }
 
-## `.env` 文件的正确定位、边界与工程红线
+Python 解释器本身不会自动读取 `.env` 文件，它只是本地开发工具（如 `pydantic-settings`、`python-dotenv` 或 `uv run --env-file .env`）采用的约定。使用 `.env` 时应落实三点规范：
 
-`.env` 文件经常被误解和误用。请牢记它的**唯一正当定位**：**本地开发环境的人体工程学便利工具，绝不是生产环境的密钥存储方案。**
+1. **在 `.gitignore` 中忽略所有真实环境文件**：
 
-### 仓库中的 `.env` 卫生规范
+```gitignore
+# 本地真实配置与密钥文件，不提交到版本库
+.env
+.env.local
+.env.*.local
+```
 
-1. **`.gitignore` 必须第一时间拦截所有真实 `.env` 文件**：
-   ```gitignore
-   # 真实本地环境配置与密钥文件（严禁提交！）
-   .env
-   .env.local
-   .env.*.local
-   ```
-2. **必须提交不含任何真实密钥的 `.env.example` 模板文件**：
-   把应用所需的全部环境变量键名、类型说明和安全的本地占位值写进 `.env.example` 并提交到 Git。新同事拉完仓库只需 `cp .env.example .env` 再填入个人测试令牌即可跑通：
-   ```dotenv
-   # 复制本文件为 .env 并填入本地开发值（严禁提交真实 .env）
-   APP_ENV=dev
-   APP_DEBUG=true
-   APP_DB__HOST=127.0.0.1
-   APP_DB__PORT=5432
-   APP_DB__PASSWORD=change-me-local-only
-   APP_JWT_SECRET=dev-only-replace-with-32-byte-random-string
-   ```
-3. **生产环境不放 `.env` 文件，由部署平台原生注入**：
+2. **在仓库中维护 `.env.example` 模板**：列出全部必需键名、说明和安全的本地占位值，供协作者执行 `cp .env.example .env` 后填入个人测试凭据：
 
-| 部署形态 | 生产密钥与配置注入方式 | 工程安全要点 |
+```dotenv
+# 复制本文件为 .env 并填入本地开发值，不要提交真实 .env
+APP_ENV=dev
+APP_DEBUG=true
+APP_DB__HOST=127.0.0.1
+APP_DB__PORT=5432
+APP_DB__PASSWORD=change-me-local-only
+APP_JWT_SECRET=dev-only-replace-with-32-byte-random-string
+```
+
+3. **生产环境由部署平台原生注入，不打包或上传 `.env` 文件**：
+
+| 部署形态 | 生产配置与密钥注入方式 | 安全要点 |
 | :--- | :--- | :--- |
-| **Kubernetes** | `Secret` 对象 + External Secrets Operator（对接云厂商密钥管家）或 CSI 挂载卷 | 避免将明文 Secret YAML 提交进 Git；优先通过 tmpfs 挂载到 `/run/secrets/` |
-| **Docker / Compose** | 运行期 `-e` / `--env-file`（宿主机受保护路径）或 Docker Secrets 文件挂载 | **绝对禁止**在 `Dockerfile` 里 `COPY .env .` 或在 `ENV` / `ARG` 中写死密码（镜像层永久留痕！） |
-| **Serverless / 边缘计算** | Cloudflare Workers Secrets（`wrangler secret put`）、AWS Secrets Manager / SSM Parameter Store | 运行期加密注入，部署日志与控制台界面自动掩码不可回读 |
-| **企业密钥中心** | HashiCorp Vault、GCP Secret Manager、AWS KMS | 支持动态短生命周期数据库凭据（Dynamic Secrets）与自动定期轮换 |
+| Kubernetes | `Secret` 对象 + External Secrets Operator 或 CSI 卷挂载 | 不把明文 Secret 清单提交进 Git；高敏感密钥优先通过内存卷挂载到 `/run/secrets/` |
+| Docker / Compose | 运行期 `-e` / `--env-file`（宿主机受控路径）或 Docker Secrets 文件挂载 | 不要在 `Dockerfile` 里 `COPY .env .`，也不要在 `ENV` / `ARG` 中写入密码（镜像层会永久保留记录） |
+| Serverless / 边缘平台 | Cloudflare Workers Secrets（`wrangler secret put`）、AWS Secrets Manager / SSM Parameter Store | 平台运行期加密注入，部署日志与控制台自动遮蔽 |
+| 企业密钥中心 | HashiCorp Vault、GCP Secret Manager、AWS KMS | 支持动态短生命周期数据库凭据和定期轮换 |
 
-!!! tip "环境变量 vs 挂载密钥文件（`_FILE` 约定）"
-    虽然环境变量足以满足绝大多数应用，但子进程默认会继承父进程的环境变量，且某些容器诊断工具（如 `docker inspect` 或崩溃转储中的 `/proc/<pid>/environ`）可能意外暴露明文环境变量。对极高安全等级的服务，建议支持“文件挂载密钥”（例如 `APP_DB__PASSWORD_FILE=/run/secrets/db_password` 或 `pydantic-settings` 的 `secrets_dir`），从内存临时文件系统读取后即刻丢弃文件句柄。
+### 环境变量与 `_FILE` 密钥文件约定
 
----
+环境变量足以满足多数 Web 服务，但子进程默认会继承父进程的完整环境变量，且 `docker inspect`、进程监控工具或崩溃转储中的 `/proc/<pid>/environ` 可能暴露明文。
 
-## 密钥与敏感信息全生命周期防泄露规范
+对安全要求更高的服务，可以支持 `_FILE` 成对约定（例如 `APP_DB_PASSWORD_FILE=/run/secrets/db_password`）：启动时从内存临时文件系统读取密钥并去掉末尾换行符。若调用方同时提供了 `APP_DB_PASSWORD` 和 `APP_DB_PASSWORD_FILE`，应在启动阶段报错拒绝歧义配置，防止排查时无法确定哪份密码生效。
 
-防止密钥泄露不能只靠“提醒开发者小心”，而要构建**运行期脱敏 + 提交前拦截 + 泄露后止血**三道工程防线。
+## 减少敏感数据暴露与泄露处置 { #_5 }
 
-### 防线一：运行期日志、序列化与异常栈脱敏
+### 运行期日志与连接串脱敏
 
-哪怕你没有把密码写进代码，下面三种日常操作依然会让密钥瞬间涌入 ELK / Datadog / Sentry 日志平台：
+即使代码中没有硬编码密码，以下三类操作仍会把密钥写入日志或监控系统：
 
-1. 启动时写 `logger.info("Starting with config: %s", settings)` —— 如果没用 `SecretStr` 或自定义脱敏类，所有密码立刻明文落盘。
-2. 直接把带鉴权信息的完整数据库连接串（`postgresql://admin:s3cr3t@db.prod:5432/app`）写进重试告警日志。
-3. 异常上报工具（如 Sentry）自动抓取调用栈局部变量时，将包含明文密钥的局部字典原样上传。
+- 启动时直接打印完整配置对象（未用 `SecretStr` 或脱敏类包装）；
+- 将带有用户名密码的数据库连接串原样写进重试或告警日志；
+- 异常监控工具（如 Sentry）上报调用栈局部变量时带出包含密钥的字典。
 
-除了使用 `SecretStr` / `Secret` 封装所有密钥字段外，对包含用户名密码的 DSN 连接串也应统一做脱敏格式化：
+除使用 `SecretStr` / `Secret` 封装独立密钥外，输出 DSN 或带鉴权信息的 URL 前应统一替换密码部分。下面使用标准库 `urllib.parse` 实现连接串脱敏（兼容 IPv6 主机地址的方括号）：
 
 ```python
 from urllib.parse import urlsplit, urlunsplit
 
 
 def redact_url_credentials(url: str) -> str:
-    """将 URL / 数据库连接串中的密码部分脱敏为 ***，安全用于日志输出。"""
+    """将 URL 或数据库连接串中的密码替换为 ***，用于安全日志输出。"""
     parts = urlsplit(url)
     if parts.password is None:
         return url
 
     host = parts.hostname or ""
-    if ":" in host:  # IPv6 字面量需保留方括号
+    if ":" in host:  # IPv6 字面量需要保留方括号
         host = f"[{host}]"
     port_suffix = f":{parts.port}" if parts.port is not None else ""
     user_prefix = f"{parts.username}:***@" if parts.username is not None else "***@"
@@ -442,232 +484,240 @@ def redact_url_credentials(url: str) -> str:
 
 
 raw_dsn = "postgresql://svc_user:P@ssw0rd_99@db.internal:5432/orders?sslmode=require"
-safe_dsn = redact_url_credentials(raw_dsn)
-assert safe_dsn == "postgresql://svc_user:***@db.internal:5432/orders?sslmode=require"
-assert "P@ssw0rd_99" not in safe_dsn
-
-# 不含密码的普通 URL 保持原样不变
-public_url = "https://api.example.com/v1/health"
-assert redact_url_credentials(public_url) == public_url
+print(redact_url_credentials(raw_dsn))
+print(redact_url_credentials("https://api.example.com/v1/health"))
 ```
 
-### 防线二：提交前与推送前自动密钥扫描（Shift-Left Gate）
+输出：
 
-人总会犯错，必须在敏感凭证离开本机之前用自动化钩子直接拦下：
+```text
+postgresql://svc_user:***@db.internal:5432/orders?sslmode=require
+https://api.example.com/v1/health
+```
 
-- **本地 `pre-commit` 钩子**：在 `.pre-commit-config.yaml` 中接入 **`gitleaks`** 或 **`detect-secrets`**，每次 `git commit` 自动扫描暂存区是否包含高熵字符串、AWS Access Key、GitHub PAT、私钥头（`-----BEGIN PRIVATE KEY-----`）等模式：
-  ```yaml
-  # .pre-commit-config.yaml 片段
-  repos:
-    - repo: https://github.com/gitleaks/gitleaks
-      rev: v8.23.3
-      hooks:
-        - id: gitleaks
-  ```
-- **远端仓库保护（GitHub Secret Scanning & Push Protection）**：在托管平台开启 Push Protection，即便开发者本地绕过了钩子（例如 `git commit --no-verify`），服务端也会在 `git push` 阶段直接拒绝携带已知厂商 Token 格式的推送。
+### 提交前与推送前密钥扫描
 
-### 防线三：密钥一旦泄露的正确应急响应（轮换优先，绝不只靠 `git revert`）
+仅靠人工复查难以彻底避免误提交，应在本地和远端同时部署自动拦截：
 
-!!! danger "血泪教训：仅执行 `git revert` 或再提交一次删除密码，等于完全没修复！"
-    很多人不小心把 API Key 推到远端后，第一反应是删掉密码再 `git commit && git push` 或 `git revert`。这完全无济于事：
-    1. Git 的设计本质是追加式历史，旧 Commit 里的明文密钥依然永久躺在 `git log -p` 和远端对象库中；
-    2. 对于公开仓库，互联网上的自动化爬虫平均在**几秒到几十秒内**就能扫走新推送的 AWS / OpenAI / GitHub 密钥！
+- **本地 `pre-commit` 钩子**：在 `.pre-commit-config.yaml` 中接入 `gitleaks` 或 `detect-secrets`，在 `git commit` 阶段扫描高熵字符串、常见云厂商密钥前缀和私钥头（如 `-----BEGIN PRIVATE KEY-----`）：
 
-一旦发现任何真实密钥进入过 Git 提交或暴露在外部日志中，必须立即按以下顺序处置：
+```yaml
+# .pre-commit-config.yaml 片段
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.23.3
+    hooks:
+      - id: gitleaks
+```
 
-1. **第一步（最高优先级，秒级执行）：吊销旧密钥并轮换新密钥（Revoke & Rotate）**——立刻在对应云平台或数据库侧作废已泄露凭证，签发全新密钥并通过生产密钥系统下发重启。只要旧密钥失效，泄露的密文就彻底变成废纸。
-2. **第二步：审计排查（Audit）**——核对泄露时间窗口内的访问日志、账单用量与权限变更记录，确认是否已发生未授权调用或横向渗透。
-3. **第三步（辅助善后）：清理仓库历史（可选）**——如果必须清除私有仓库历史残留，使用 **`git filter-repo`**（而非早已废弃的 `git filter-branch`）彻底抹除目标文件或替换敏感字符串并强制推送，同时通知所有协作者重新克隆。**切记：清理历史只是善后，永远不能替代第一步的密钥轮换！**
+- **远端仓库 Push Protection**：在 GitHub / GitLab 等代码托管平台开启 Secret Scanning 与 Push Protection。即使本地使用了 `git commit --no-verify` 跳过钩子，服务端仍会在 `git push` 时拒绝包含已知厂商 Token 格式的提交。
 
----
+### 密钥泄露后的应急处置
 
-## 练习与实战
+> 仅执行 `git revert` 或新提交一次删除密码，不能修复泄露。Git 历史是追加式的，旧提交中的明文仍保留在 `git log -p` 和远端对象库中；公开仓库推送的常见云密钥往往在几秒到几十秒内就会被自动化爬虫抓取。
 
-### 练习 1：实现支持“密钥文件（`_FILE`）”与强脱敏的配置加载器
+一旦确认真实凭据进入 Git 提交或外部日志，按以下顺序处置：
 
-在容器生产环境中，常见的安全约定是支持成对环境变量：若设置了 `APP_DB_PASSWORD_FILE`（指向挂载的密钥文件路径，如 `/run/secrets/db_password`），则读取该文件内容并去除末尾换行符；否则回退读取 `APP_DB_PASSWORD`；如果两者都未设置或文件不存在，则在启动期抛出清晰的 `ValueError`。
+1. **吊销并轮换密钥（首要步骤）**：立即在对应云平台、数据库或第三方服务侧作废已泄露凭据，签发新密钥并下发重启服务。只要旧凭据失效，泄露内容即失去利用价值。
+2. **审计影响范围**：核对泄露时间窗口内的访问日志、账单用量与权限变更记录，确认是否存在未授权调用。
+3. **清理仓库历史（善后措施）**：若需要从私有仓库抹除残留历史，使用 `git filter-repo`（替代已废弃的 `git filter-branch`）清除对应文件或替换敏感字符串并强制推送，再通知所有协作者重新克隆。清理历史只能作为善后，不能替代第一步的密钥轮换。
 
-请你用纯标准库编写函数 `load_secret_from_env(name: str, env: Mapping[str, str]) -> Secret`，并处理以下边界情况：
-1. 若同时设置了 `name` 和 `f"{name}_FILE"`，抛出 `ValueError` 拒绝歧义配置；
-2. 若文件存在但内容去除空白后为空，抛出 `ValueError`；
-3. 返回的 `Secret` 对象在 `str()`、`repr()` 中均不泄露明文，只有调用 `.reveal()` 才返回真实密钥。
+## 习题
 
-??? success "点击查看答案与解析"
-    拒绝“同时提供明文变量与 `_FILE` 变量”的歧义配置，是防止运维排查时搞不清到底哪份密码生效的重要工程细节：
+??? question "习题 1：实现支持 `_FILE` 约定的安全密钥加载器"
 
-    ```python
-    import tempfile
-    from collections.abc import Mapping
-    from pathlib import Path
+    容器环境常用成对环境变量传递密钥：若设置了 `APP_DB_PASSWORD_FILE`（指向挂载文件路径，如 `/run/secrets/db_password`），则读取文件内容并去除首尾空白；否则回退读取 `APP_DB_PASSWORD`。
 
+    请用标准库实现 `load_secret_from_env(name: str, env: Mapping[str, str]) -> Secret`，满足：
 
-    class Secret:
-        __slots__ = ("_value",)
+    1. 同时设置 `name` 和 `f"{name}_FILE"` 时抛出 `ValueError` 拒绝歧义；
+    2. 文件不存在或去除空白后为空时抛出 `ValueError`；
+    3. 返回的 `Secret` 对象在 `str()` 和 `repr()` 中不暴露明文，只有调用 `.reveal()` 才返回原值。
 
-        def __init__(self, value: str) -> None:
-            self._value = value
+    ??? note "参考解答"
 
-        def reveal(self) -> str:
-            return self._value
+        同时拒绝明文变量与 `_FILE` 变量共存，可避免运维排查时误判生效来源：
 
-        def __repr__(self) -> str:
-            return "Secret('**********')"
-
-        def __str__(self) -> str:
-            return "**********"
+        ```python
+        import tempfile
+        from collections.abc import Mapping
+        from pathlib import Path
 
 
-    def load_secret_from_env(name: str, env: Mapping[str, str]) -> Secret:
-        file_key = f"{name}_FILE"
-        direct_val = env.get(name)
-        file_path_str = env.get(file_key)
+        class Secret:
+            __slots__ = ("_value",)
 
-        if direct_val and file_path_str:
-            raise ValueError(f"Ambiguous config: set either {name} or {file_key}, not both")
+            def __init__(self, value: str) -> None:
+                self._value = value
 
-        if file_path_str:
-            secret_path = Path(file_path_str)
-            if not secret_path.is_file():
-                raise ValueError(f"Secret file referenced by {file_key} not found: {secret_path}")
-            content = secret_path.read_text(encoding="utf-8").strip()
-            if not content:
-                raise ValueError(f"Secret file referenced by {file_key} is empty: {secret_path}")
-            return Secret(content)
+            def reveal(self) -> str:
+                return self._value
 
-        if direct_val and direct_val.strip():
-            return Secret(direct_val.strip())
+            def __repr__(self) -> str:
+                return "Secret('**********')"
 
-        raise ValueError(f"Missing required secret: set {name} or {file_key}")
+            def __str__(self) -> str:
+                return "**********"
 
 
-    with tempfile.TemporaryDirectory() as tmp:
-        secret_file = Path(tmp) / "db_password"
-        secret_file.write_text("ultra-secret-pw\n", encoding="utf-8")
+        def load_secret_from_env(name: str, env: Mapping[str, str]) -> Secret:
+            file_key = f"{name}_FILE"
+            direct_val = env.get(name)
+            file_path_str = env.get(file_key)
 
-        # 1. 通过 _FILE 加载
-        s1 = load_secret_from_env("APP_DB_PASSWORD", {"APP_DB_PASSWORD_FILE": str(secret_file)})
-        assert s1.reveal() == "ultra-secret-pw"
-        assert "ultra-secret" not in repr(s1) and "ultra-secret" not in str(s1)
+            if direct_val and file_path_str:
+                raise ValueError(f"配置歧义：只能设置 {name} 或 {file_key} 其中之一")
 
-        # 2. 同时设置两者时快速失败
-        try:
-            load_secret_from_env(
-                "APP_DB_PASSWORD",
-                {"APP_DB_PASSWORD": "a", "APP_DB_PASSWORD_FILE": str(secret_file)},
-            )
-        except ValueError as exc:
-            assert "Ambiguous" in str(exc)
-        else:
-            raise AssertionError("Expected ValueError on ambiguous secret sources")
-    ```
+            if file_path_str:
+                secret_path = Path(file_path_str)
+                if not secret_path.is_file():
+                    raise ValueError(f"{file_key} 指向的文件不存在: {secret_path}")
+                content = secret_path.read_text(encoding="utf-8").strip()
+                if not content:
+                    raise ValueError(f"{file_key} 指向的文件为空: {secret_path}")
+                return Secret(content)
 
-### 练习 2：编写 `.env.example` 与配置 Schema 的一致性 CI 检查器
+            if direct_val and direct_val.strip():
+                return Secret(direct_val.strip())
 
-团队项目迭代半年后，经常出现代码里新增了 3 个必填环境变量，但大家忘了同步更新 `.env.example`，导致新同事按模板复制启动时报错。
-
-请编写一个标准库校验函数 `check_env_example_sync(required_keys: set[str], example_text: str) -> list[str]`：
-1. 解析 `.env.example` 中的所有键名；
-2. 找出 `required_keys` 中漏写在 `.env.example` 的键名；
-3. 同时检查 `.env.example` 中是否疑似误填了真实密钥前缀（例如以 `sk-live-`、`ghp_`、`AKIA` 开头的危险值），返回所有问题告警列表。
-
-??? success "点击查看答案与解析"
-    把这类检查作为一条单元测试放进 `tests/test_config.py`，就能在 CI 阶段永久杜绝文档模板漂移和样例密钥误入库：
-
-    ```python
-    SUSPICIOUS_PREFIXES = ("sk-live-", "ghp_", "AKIA", "-----BEGIN ")
+            raise ValueError(f"缺少必填密钥：请设置 {name} 或 {file_key}")
 
 
-    def check_env_example_sync(required_keys: set[str], example_text: str) -> list[str]:
-        declared: dict[str, str] = {}
-        issues: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_file = Path(tmp) / "db_password"
+            secret_file.write_text("ultra-secret-pw\n", encoding="utf-8")
 
-        for lineno, raw_line in enumerate(example_text.splitlines(), start=1):
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip("'\"")
-            declared[key] = val
+            s = load_secret_from_env("APP_DB_PASSWORD", {"APP_DB_PASSWORD_FILE": str(secret_file)})
+            print("掩码:", s, "| 解包:", s.reveal())
 
-            for prefix in SUSPICIOUS_PREFIXES:
-                if val.startswith(prefix):
-                    issues.append(f"Line {lineno}: {key} looks like a real secret ({prefix}...)")
+            try:
+                load_secret_from_env(
+                    "APP_DB_PASSWORD",
+                    {"APP_DB_PASSWORD": "plain", "APP_DB_PASSWORD_FILE": str(secret_file)},
+                )
+            except ValueError as exc:
+                print("歧义拦截:", exc)
+        ```
 
-        missing = sorted(required_keys - declared.keys())
-        for key in missing:
-            issues.append(f"Missing required key in .env.example: {key}")
+        输出：
 
-        return issues
+        ```text
+        掩码: ********** | 解包: ultra-secret-pw
+        歧义拦截: 配置歧义：只能设置 APP_DB_PASSWORD 或 APP_DB_PASSWORD_FILE 其中之一
+        ```
 
+??? question "习题 2：编写 `.env.example` 与配置项的一致性检查器"
 
-    required = {"APP_ENV", "APP_DATABASE_URL", "APP_JWT_SECRET"}
+    项目演进过程中，新增的必填环境变量容易漏写进 `.env.example`，或者有人不小心把真实密钥填进了示例文件。请用标准库实现 `check_env_example_sync(required_keys: set[str], example_text: str) -> list[str]`：
 
-    bad_example = """
-    APP_ENV=dev
-    APP_JWT_SECRET=sk-live-real-leaked-key
-    """
-    problems = check_env_example_sync(required, bad_example)
-    assert len(problems) == 2
-    assert any("APP_DATABASE_URL" in p for p in problems)
-    assert any("looks like a real secret" in p for p in problems)
+    1. 解析 `.env.example` 中的所有键值对；
+    2. 找出 `required_keys` 中漏写的键名；
+    3. 检查值是否以常见真实密钥前缀（如 `sk-live-`、`ghp_`、`AKIA`、`-----BEGIN `）开头，返回全部问题列表。
 
-    good_example = """
-    APP_ENV=dev
-    APP_DATABASE_URL=postgresql://dev:change-me@localhost:5432/app
-    APP_JWT_SECRET=change-me-local-only
-    """
-    assert check_env_example_sync(required, good_example) == []
-    ```
+    ??? note "参考解答"
 
-### 练习 3：为日志字典编写递归敏感字段脱敏器
+        可以将此检查放进 `tests/test_config.py`，在 CI 阶段自动拦截模板漂移与样例密钥误入库：
 
-假设你的服务在启动或处理 Webhook 请求时，需要把一个嵌套字典（可能包含多层嵌套 `dict` 与 `list`）格式化为安全日志。编写函数 `redact_mapping(obj: object) -> object`：
-- 凡是字典键名（忽略大小写）包含 `"password"`、`"secret"`、`"token"`、`"api_key"`、`"authorization"` 之一，将其值替换为 `"***REDACTED***"`；
-- 递归处理嵌套 `dict` 与 `list`，且**不原地修改**原始输入字典；
-- 对普通非敏感字段原样保留。
-
-??? success "点击查看答案与解析"
-    纯函数递归构造新副本，避免修改业务正在使用的原始数据结构，同时在日志落盘前彻底抹去任意深度的敏感键值：
-
-    ```python
-    SENSITIVE_KEYWORDS = ("password", "secret", "token", "api_key", "authorization")
+        ```python
+        SUSPICIOUS_PREFIXES = ("sk-live-", "ghp_", "AKIA", "-----BEGIN ")
 
 
-    def _is_sensitive_key(key: str) -> bool:
-        lowered = key.lower()
-        return any(word in lowered for word in SENSITIVE_KEYWORDS)
+        def check_env_example_sync(required_keys: set[str], example_text: str) -> list[str]:
+            declared: dict[str, str] = {}
+            issues: list[str] = []
+
+            for lineno, raw_line in enumerate(example_text.splitlines(), start=1):
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip("'\"")
+                declared[key] = val
+
+                for prefix in SUSPICIOUS_PREFIXES:
+                    if val.startswith(prefix):
+                        issues.append(f"Line {lineno}: {key} 疑似包含真实密钥 ({prefix}...)")
+
+            for key in sorted(required_keys - declared.keys()):
+                issues.append(f".env.example 缺少必填项: {key}")
+
+            return issues
 
 
-    def redact_mapping(obj: object) -> object:
-        if isinstance(obj, dict):
-            return {
-                k: "***REDACTED***" if _is_sensitive_key(str(k)) else redact_mapping(v)
-                for k, v in obj.items()
-            }
-        if isinstance(obj, list):
-            return [redact_mapping(item) for item in obj]
-        return obj
+        required = {"APP_ENV", "APP_DATABASE_URL", "APP_JWT_SECRET"}
+        bad_example = """
+        APP_ENV=dev
+        APP_JWT_SECRET=sk-live-example-leaked-key
+        """
+        for item in check_env_example_sync(required, bad_example):
+            print(item)
+        ```
+
+        输出：
+
+        ```text
+        Line 3: APP_JWT_SECRET 疑似包含真实密钥 (sk-live-...)
+        .env.example 缺少必填项: APP_DATABASE_URL
+        ```
+
+??? question "习题 3：编写递归敏感字段脱敏函数"
+
+    服务在记录结构化配置或 Webhook 负载前，需要对任意深度的嵌套 `dict` 与 `list` 做敏感字段脱敏。请实现 `redact_mapping(obj: object) -> object`：
+
+    1. 字典键名（忽略大小写）包含 `"password"`、`"secret"`、`"token"`、`"api_key"`、`"authorization"` 之一时，其值替换为 `"***REDACTED***"`；
+    2. 递归处理嵌套 `dict` 和 `list`，且不原地修改原始输入对象；
+    3. 非敏感字段原样保留。
+
+    ??? note "参考解答"
+
+        通过递归返回新容器，既能清理多层嵌套中的敏感键值，又不影响业务代码继续使用原对象：
+
+        ```python
+        SENSITIVE_KEYWORDS = ("password", "secret", "token", "api_key", "authorization")
 
 
-    payload = {
-        "service": "billing",
-        "db": {"host": "db.internal", "db_password": "p1", "port": 5432},
-        "headers": [
-            {"Authorization": "Bearer abc123", "User-Agent": "acme/1.0"},
-            {"X-Api_Key": "k-999"},
-        ],
-    }
+        def _is_sensitive_key(key: str) -> bool:
+            lowered = key.lower()
+            return any(word in lowered for word in SENSITIVE_KEYWORDS)
 
-    safe = redact_mapping(payload)
-    assert safe == {
-        "service": "billing",
-        "db": {"host": "db.internal", "db_password": "***REDACTED***", "port": 5432},
-        "headers": [
-            {"Authorization": "***REDACTED***", "User-Agent": "acme/1.0"},
-            {"X-Api_Key": "***REDACTED***"},
-        ],
-    }
-    # 验证未原地修改原始 payload
-    assert payload["db"]["db_password"] == "p1"
-    ```
+
+        def redact_mapping(obj: object) -> object:
+            if isinstance(obj, dict):
+                return {
+                    k: "***REDACTED***" if _is_sensitive_key(str(k)) else redact_mapping(v)
+                    for k, v in obj.items()
+                }
+            if isinstance(obj, list):
+                return [redact_mapping(item) for item in obj]
+            return obj
+
+
+        payload = {
+            "service": "billing",
+            "db": {"host": "db.internal", "db_password": "p1", "port": 5432},
+            "headers": [
+                {"Authorization": "Bearer abc123", "User-Agent": "acme/1.0"},
+                {"X-Api_Key": "k-999"},
+            ],
+        }
+
+        safe = redact_mapping(payload)
+        print("脱敏后:", safe)
+        print("原值未变:", payload["db"]["db_password"])
+        ```
+
+        输出：
+
+        ```text
+        脱敏后: {'service': 'billing', 'db': {'host': 'db.internal', 'db_password': '***REDACTED***', 'port': 5432}, 'headers': [{'Authorization': '***REDACTED***', 'User-Agent': 'acme/1.0'}, {'X-Api_Key': '***REDACTED***'}]}
+        原值未变: p1
+        ```
+
+## 参考资料
+
+- [The Twelve-Factor App: III. Config](https://12factor.net/config)
+- [Python 官方文档 — `tomllib` 解析 TOML](https://docs.python.org/3/library/tomllib.html)
+- [Python 官方文档 — `os.environ` 进程环境变量](https://docs.python.org/3/library/os.html#os.environ)
+- [Pydantic Settings 官方文档](https://docs.pydantic.dev/latest/concepts/pydantic_settings/)
+- [git-filter-repo 官方仓库](https://github.com/newren/git-filter-repo)

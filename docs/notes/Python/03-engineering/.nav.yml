@@ -1,14 +1,20 @@
 icon: lucide/omega
 
 nav:
-  - overview.md
-  - 01-project-layout-and-entrypoints.md
-  - 02-pyproject-and-uv.md
-  - 03-configuration-and-secrets.md
-  - 04-logging-and-observability.md
-  - 05-linting-and-formatting.md
-  - 06-static-type-checking.md
-  - 07-pytest-and-mocking.md
-  - 08-test-design-and-coverage.md
-  - 09-debugging-and-profiling.md
-  - 10-packaging-and-ci-cd.md
+  - 项目工程导读: overview.md
+  - 目录、环境与依赖:
+      - 项目结构与运行入口: 01-project-layout-and-entrypoints.md
+      - python-version.md
+      - 依赖管理与 uv: 02-pyproject-and-uv.md
+  - 配置、日志与调试:
+      - 配置与环境变量: 03-configuration-and-secrets.md
+      - 日志与可观测性: 04-logging-and-observability.md
+      - 调试与性能分析: 09-debugging-and-profiling.md
+  - 自动化测试:
+      - unit-tests.md
+      - pytest 与 Mock: 07-pytest-and-mocking.md
+      - 测试设计与覆盖率: 08-test-design-and-coverage.md
+  - 代码质量与发布:
+      - 代码规范与 Ruff: 05-linting-and-formatting.md
+      - 静态类型检查: 06-static-type-checking.md
+      - 打包、发布与 CI/CD: 10-packaging-and-ci-cd.md

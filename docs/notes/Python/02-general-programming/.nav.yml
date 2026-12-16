@@ -1,16 +1,20 @@
 icon: lucide/terminal
 
 nav:
-  - overview.md
-  - 01-text-and-regex.md
-  - 02-collections-and-algorithms.md
-  - 03-datetime-and-timezone.md
-  - 04-filesystem-and-paths.md
-  - 05-io-streams-and-serialization.md
-  - 06-crypto-hashing-and-random.md
-  - 07-os-processes-and-cli.md
-  - 08-threading-and-multiprocessing.md
-  - 09-asyncio-and-structured-concurrency.md
-  - 10-socket-and-network-protocols.md
-  - 11-http-tls-and-websocket.md
-  - 12-sqlite-and-local-caching.md
+  - 通用编程导读: overview.md
+  - 文本与数据:
+      - 文本处理与正则表达式: 01-text-and-regex.md
+      - 数据结构与算法: 02-collections-and-algorithms.md
+      - 日期与时间: 03-datetime-and-timezone.md
+  - 文件与系统:
+      - 文件系统与路径: 04-filesystem-and-paths.md
+      - I/O、序列化与归档: 05-io-streams-and-serialization.md
+      - 系统编程与命令行: 07-os-processes-and-cli.md
+  - 网络编程:
+      - Socket、TCP 与 UDP: 10-socket-and-network-protocols.md
+      - HTTP、TLS 与 WebSocket: 11-http-tls-and-websocket.md
+  - 并发编程:
+      - 多线程、多进程与执行器: 08-threading-and-multiprocessing.md
+      - 异步编程与 asyncio: 09-asyncio-and-structured-concurrency.md
+  - 数据库与缓存: 12-sqlite-and-local-caching.md
+  - 哈希、编码与随机数: 06-crypto-hashing-and-random.md

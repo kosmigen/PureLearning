@@ -1,53 +1,49 @@
-# Pydantic v2 数据校验与序列化
+# Pydantic v2 的校验与序列化
 
-在 Python Web 开发、配置加载以及大模型结构化输出（LLM Structured Outputs）中，系统边界每天都在吞吐来自公网客户端、第三方 Webhook、消息队列和环境变量的“脏数据”。如果任由原始 `dict` 在业务代码里裸奔，等到深层函数抛出 `KeyError` 或 `TypeError` 时，排查成本会成倍放大。
+本文系统梳理 Pydantic v2 的底层架构与核心 API、读写边界模型拆分、严格模式与 `PATCH` 局部更新语义、自定义校验器、`TypeAdapter` 与判别联合，以及错误脱敏、别名序列化与 JSON Schema 导出。示例基于 Python 3.14 与 Pydantic 2（安装依赖：`pip install pydantic` 或 `uv add pydantic`）。
 
-**Pydantic v2** 是现代 Python 生态的事实标准数据契约引擎：你只需用标准 Python 类型注解声明数据结构，它就能在系统入口处完成**高速运行时校验、精准错误定位、零样板序列化以及标准 JSON Schema 生成**。
+在接口边界处理外部输入时，类型注解只是静态提示；Pydantic v2 把同样的类型定义编译为运行时校验与序列化器，同时产出标准 JSON Schema，使文档、静态类型检查与运行时契约保持一致。
 
----
+## 架构原理与 v2 核心 API { #pydantic-v2-rust }
 
-## Pydantic v2 架构飞跃：Rust 核心与声明式契约思维
-
-Pydantic v1 曾因纯 Python 递归校验逻辑在高频接口下存在性能瓶颈，而 **Pydantic v2** 做了一次彻底的架构重写——将底层校验器与 JSON 序列化引擎抽离为独立的 Rust 扩展库 **`pydantic-core`**。
+Pydantic v1 依赖纯 Python 递归逻辑完成字段验证，高频序列化场景下存在明显开销。Pydantic v2 重构了底层架构，将校验和 JSON 序列化核心抽离为独立的 Rust 扩展库 **`pydantic-core`**：
 
 ```mermaid
 flowchart LR
-    PY["Python 类定义 + 类型注解<br/>(BaseModel / TypeAdapter)"]
-    CS["CoreSchema 编译产物<br/>(模型定义时一次性生成)"]
-    RUST["pydantic-core (Rust 引擎)<br/>直接解析 JSON 字节流 -> 校验 -> 构造对象 / 输出 JSON"]
-    JS["JSON Schema 2020-12<br/>(驱动 FastAPI OpenAPI / LLM 约束)"]
+    PY["Python 类定义与类型注解 (BaseModel / TypeAdapter)"]
+    CS["CoreSchema 编译产物 (类定义时一次性生成)"]
+    RUST["pydantic-core Rust 引擎 (解析、校验与 JSON 序列化)"]
+    JS["JSON Schema 2020-12 (OpenAPI 与 LLM 结构化输出)"]
 
     PY --> CS
     CS --> RUST
     CS --> JS
 ```
 
-这一架构带来三项直接的工程红利：
+这一架构带来三项直接变化：
 
-1. **数量级性能提升**：常规嵌套模型校验与序列化速度相比 v1 提升 **5x–50x**；尤其是 `model_validate_json()` 与 `model_dump_json()` 直接在 Rust 层完成 JSON 字节流与对象间的转换，省去了中间生成 Python `dict` 的额外内存分配开销。
-2. **单一事实来源（Single Source of Truth）**：一份类型声明同时充当静态类型检查（`mypy` / `pyright`）、运行时契约校验、API 文档（OpenAPI）与结构化提示词 Schema，彻底消除“文档写一套、代码验一套”的漂移。
-3. **语义更清晰的 v2 现代 API**：彻底清理了 v1 遗留的命名冲突，统一以 `model_` 前缀命名模型方法，以免与业务字段名（如 `schema`、`dict`、`json`）撞车。
+1. **双入口解析路径**：`model_validate(data)` 面向已有的 Python 对象（如字典、ORM 实例），`model_validate_json(raw_json)` 则直接把 JSON 字节流交给 Rust 解析与校验，跳过中间 Python 字典构造。
+2. **单一事实来源**：一份 `BaseModel` 声明同时服务于静态类型检查（`mypy` / `pyright`）、运行时校验、FastAPI OpenAPI 文档以及大模型结构化输出 Schema。
+3. **统一的 `model_` 方法前缀**：v2 清理了 v1 中 `dict`、`json`、`schema` 等容易与业务字段重名的旧方法，改用统一的 `model_*` 命名规范。
 
 | 能力 | 已废弃的 Pydantic v1 写法 | Pydantic v2 现代写法 |
 | :--- | :--- | :--- |
-| 从字典构造并校验 | `User.parse_obj(data)` | `User.model_validate(data)` |
-| 从 JSON 字符串直接校验 | `User.parse_raw(raw_json)` | `User.model_validate_json(raw_json)` |
+| 从 Python 对象/字典构造并校验 | `User.parse_obj(data)` | `User.model_validate(data)` |
+| 从 JSON 字符串直接解析并校验 | `User.parse_raw(raw_json)` | `User.model_validate_json(raw_json)` |
 | 导出为 Python 字典 | `user.dict()` | `user.model_dump()` |
 | 直接序列化为 JSON 字符串 | `user.json()` | `user.model_dump_json()` |
 | 模型配置 | 内部类 `class Config:` | 类属性 `model_config = ConfigDict(...)` |
 | 自定义字段/模型校验 | `@validator` / `@root_validator` | `@field_validator` / `@model_validator` |
-| 生成 JSON Schema | `User.schema()` | `User.model_json_schema()` |
+| 导出 JSON Schema | `User.schema()` | `User.model_json_schema()` |
 
----
+## 读写边界拆分：创建、更新与响应模型 { #orm-api }
 
-## 模型分层：为什么绝不能把数据库 ORM 模型直接暴露给 API？
+把同一张数据库表模型同时用于“注册入参”“更新入参”和“查询响应”会直接引入两类安全风险：
 
-新手写接口时最诱人的捷径，就是把一张 `User` 数据库表模型同时拿来做“注册入参”、“更新入参”和“查询出参”。这在真实生产中会直接埋下两类高危安全漏洞：
+1. **批量赋值越权（Mass Assignment）**：如果内部模型包含 `role: str = "member"` 或 `is_admin: bool = False`，且更新接口直接用该模型解析客户端 JSON，攻击者只需在更新请求中附加 `"role": "admin"` 即可提权。
+2. **敏感字段泄露（Excessive Data Exposure）**：数据库记录通常包含 `password_hash`、`mfa_secret` 或内部风控字段，复用同一模型作为输出时一旦漏掉过滤，内部数据就会直接序列化到公网响应中。
 
-1. **批量赋值越权（Mass Assignment）**：如果 `User` 表上有 `role: str = "member"` 或 `is_admin: bool = False`，而更新接口直接把前端 JSON 绑定到同一个模型上，攻击者只需在修改昵称的请求里顺手多传一个 `"role": "admin"`，就完成了提权。
-2. **敏感字段意外泄露（Excessive Data Exposure）**：数据库表里往往包含 `password_hash`、`mfa_secret`、`internal_risk_score` 等内部字段。只要有一次忘记手动剔除，就会把哈希密码或风控分直接序列化到公网 JSON 里。
-
-**生产铁律：按“读写边界”拆分独立模型**——请求创建模型（`Create`）、局部更新模型（`Update`）、对外响应模型（`Public` / `Response`）与内部持久化/领域模型严格隔离：
+更稳妥的做法是按读写边界拆分模型：创建入参（`Create`）、局部更新入参（`Update`）、内部存储模型（`InDB`）和对外响应模型（`Public`）各司其职。当内部数据来自 SQLAlchemy ORM 实例或 `dataclass` 时，在配置中开启 `from_attributes=True`（替代 v1 的 `orm_mode=True`），即可直接按属性读取并安全裁剪字段：
 
 ```python
 from datetime import datetime, timezone
@@ -55,21 +51,21 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class UserBase(BaseModel):
-    """请求与响应共享的公共安全字段。"""
+    """请求与响应共享的公共字段。"""
 
     username: str = Field(min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_]+$")
     display_name: str = Field(min_length=1, max_length=64)
 
 
 class UserCreate(UserBase):
-    """注册入参：仅允许提交明文密码，禁止传入 id、role 或 is_active！"""
+    """注册入参：仅接收公开字段与明文密码，拒绝未知字段。"""
 
-    model_config = ConfigDict(extra="forbid")  # 遇到未声明的多余字段（如 role）直接拒绝 422
+    model_config = ConfigDict(extra="forbid")
     password: str = Field(min_length=12, max_length=128)
 
 
 class UserUpdate(BaseModel):
-    """PATCH 局部更新入参：所有可改字段均为可选。"""
+    """PATCH 局部更新入参：只暴露允许客户端修改的字段。"""
 
     model_config = ConfigDict(extra="forbid")
     display_name: str | None = Field(default=None, min_length=1, max_length=64)
@@ -77,7 +73,7 @@ class UserUpdate(BaseModel):
 
 
 class UserInDB(UserBase):
-    """内部持久化/领域模型（例如来自 SQLAlchemy ORM 对象）：绝不直接返回公网。"""
+    """内部持久化模型，不直接对外序列化。"""
 
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -88,7 +84,7 @@ class UserInDB(UserBase):
 
 
 class UserPublic(UserBase):
-    """对外安全响应模型：自动裁剪掉 password_hash 等内部敏感字段。"""
+    """对外响应模型：自动过滤 role 与 password_hash 等内部字段。"""
 
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -96,7 +92,6 @@ class UserPublic(UserBase):
     created_at: datetime
 
 
-# 模拟内部完整记录 -> 安全投影为对外响应
 db_user = UserInDB(
     id=42,
     username="alice_dev",
@@ -106,34 +101,41 @@ db_user = UserInDB(
     created_at=datetime(2026, 5, 1, tzinfo=timezone.utc),
 )
 public_view = UserPublic.model_validate(db_user)
-dumped = public_view.model_dump()
-assert "password_hash" not in dumped and "role" not in dumped
-assert dumped["username"] == "alice_dev"
-print("对外安全响应:", public_view.model_dump_json())
+print(public_view.model_dump_json())
 ```
 
----
+输出：
 
-## 字段约束、严格模式与“缺失 vs `null`”辨析
+```text
+{"username":"alice_dev","display_name":"Alice","id":42,"bio":null,"created_at":"2026-05-01T00:00:00Z"}
+```
 
-### `Field`、`Annotated` 可复用类型与 `ConfigDict`
+## 必填、可空、严格模式与局部更新 { #vs-null }
 
-在大型 API 中，像“正整数金额（单位：分）”、“非空去空白字符串”、“商品 SKU 编码”这样的业务类型会在几十个接口中反复出现。利用 Python 标准库的 `typing.Annotated` 将 `Field(...)` 封装为**可复用语义类型别名**，比到处复制粘贴约束条件干净得多：
+在 Pydantic v2 中，“允许为 `None`”和“字段可选（可不传）”是两个正交概念：
+
+- `bio: str | None` 没有默认值，表示**必填但允许显式传入 `null`**；
+- `bio: str | None = None` 带有默认值，表示**可省略，且允许传入 `null`**。
+
+对于未声明的多余键，`ConfigDict(extra=...)` 支持三种策略：`"ignore"`（默认，静默丢弃）、`"forbid"`（拒绝并报错 `extra_forbidden`，适合请求入参尽早暴露拼写错误与越权探测）以及 `"allow"`（保留到 `model_extra`）。
+
+### `Field`、`Annotated` 语义类型与 `ConfigDict`
+
+像“以分为单位的正整数金额”“SKU 编码”这类约束往往会在多个接口重复出现。结合标准库 `typing.Annotated` 将 `Field(...)` 封装为语义类型别名，可以在多个模型间复用而不必重复书写校验参数：
 
 ```python
 from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-# 定义可跨模型复用的强约束语义类型
 CentAmount = Annotated[int, Field(gt=0, le=100_000_000, description="交易金额（单位：分）")]
 SkuCode = Annotated[str, Field(pattern=r"^[A-Z]{2,6}-\d{4}$", examples=["BOOK-3014"])]
 
 
 class OrderItem(BaseModel):
     model_config = ConfigDict(
-        extra="forbid",            # 拒绝未知字段，尽早暴露拼写错误与越权探测
-        frozen=True,               # 构造后不可变（值对象语义，可作为字典键或放入 set）
-        str_strip_whitespace=True, # 自动去除字符串首尾空白
+        extra="forbid",
+        frozen=True,                # 构造后不可变，支持作为字典键或放入集合
+        str_strip_whitespace=True,  # 自动裁剪字符串首尾空白
     )
 
     sku: SkuCode
@@ -142,27 +144,36 @@ class OrderItem(BaseModel):
 
 
 item = OrderItem(sku="  BOOK-3014  ", quantity=2, unit_price_cents=8900)
-assert item.sku == "BOOK-3014"
+print("标准化后:", item)
 
 try:
     item.quantity = 5  # type: ignore[misc]
 except ValidationError as err:
-    print("frozen 保护触发:", err.errors()[0]["type"])
+    print("frozen 保护:", err.errors()[0]["type"])
 ```
 
-### 严格模式（`strict=True`）vs 默认宽松转换（Lax / Coercion）
+输出：
 
-Pydantic 默认运行在 **Lax（宽松转换）模式**：它会尽力把相容输入转换为目标类型，例如把字符串 `"42"` 转为 `int(42)`、把 `"true"` 转为 `bool(True)`。这在处理 HTTP 查询参数（本质上全是字符串）和环境变量时非常顺手，但在处理 JSON 请求体时却可能掩盖调用方类型错误——例如把 `"123"` 静默转成整数 `123`，甚至把 `1` 转成 `True`。
+```text
+标准化后: sku='BOOK-3014' quantity=2 unit_price_cents=8900
+frozen 保护: frozen_instance
+```
 
-在核心交易、配置校验或强契约 JSON API 中，可以通过 `ConfigDict(strict=True)` 或局部 `StrictInt` / `Field(strict=True)` 开启**严格模式**：
+如果模型保持可变（未开启 `frozen=True`），Pydantic 默认只在实例初始化时校验一次，后续直接赋值 `obj.quantity = -1` 不会再次校验；需要持续保护可变对象时，可显式开启 `ConfigDict(validate_assignment=True)`。
 
-| 输入值 | 目标字段类型 | 默认 Lax 模式结果 | 严格模式（`strict=True`）结果 |
+### 严格模式（`strict=True`）与默认宽松转换
+
+Pydantic 默认处于 **Lax（宽松转换）模式**，会尝试把相容输入转为目标类型（如 `"42"` 转为 `42`、`"true"` 转为 `True`）。处理 HTTP 查询参数或环境变量（原始值全是字符串）时这很方便，但在 JSON 请求体或资金交易场景下，隐式转换可能掩盖调用方的类型错误。
+
+可通过 `ConfigDict(strict=True)` 或字段级 `Field(strict=True)` / `StrictInt` 开启严格模式。注意 `strict=True` 在 Python 对象通道与 JSON 通道下的细微差别：
+
+| 输入值 | 目标字段类型 | 默认 Lax 模式 | 严格模式（`strict=True`） |
 | :--- | :--- | :--- | :--- |
 | `"42"` | `int` | 转为 `42` | 报错 `int_type` |
 | `42.0` | `int` | 转为 `42`（无小数部分时允许） | 报错 `int_type` |
 | `1` / `"yes"` | `bool` | 转为 `True` | 报错 `bool_type` |
-| `"2026-05-01T10:00:00Z"`（来自 `model_validate` 字典） | `datetime` | 转为 `datetime` 对象 | 报错 `datetime_type` |
-| `"2026-05-01T10:00:00Z"`（来自 `model_validate_json` JSON） | `datetime` | 转为 `datetime` 对象 | **允许！**（JSON 原生无 datetime 类型，Pydantic 专门为 JSON 解析做了严格且合理的日期格式放行） |
+| `"2026-05-01T10:00:00Z"`（经 `model_validate`） | `datetime` | 转为 `datetime` | 报错 `datetime_type` |
+| `"2026-05-01T10:00:00Z"`（经 `model_validate_json`） | `datetime` | 转为 `datetime` | 允许（JSON 无原生日期类型，严格校验 ISO-8601 格式） |
 
 ```python
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -179,69 +190,89 @@ class StrictTransfer(BaseModel):
     confirmed: bool
 
 
-# Lax 模式会静默把字符串和整数转成 int / bool
 lax = LaxTransfer.model_validate({"amount_cents": "5000", "confirmed": "true"})
-assert lax.amount_cents == 5000 and lax.confirmed is True
+print("Lax 结果:", lax)
 
-# Strict 模式拒绝任何隐式类型转换
 try:
     StrictTransfer.model_validate({"amount_cents": "5000", "confirmed": True})
 except ValidationError as err:
-    assert err.errors()[0]["type"] == "int_type"
-    print("严格模式拦截类型漂移:", err.errors()[0]["msg"])
+    print("Strict 拦截:", err.errors()[0]["type"], "-", err.errors()[0]["msg"])
 ```
 
-### PATCH 局部更新核心难题：区分“字段未传”与“显式传入 `null`”
+输出：
 
-实现 `PATCH /v1/users/42` 时，下面两个 JSON 的业务语义截然不同：
+```text
+Lax 结果: amount_cents=5000 confirmed=True
+Strict 拦截: int_type - Input should be a valid integer
+```
 
-- `{"display_name": "Bob"}`：用户**只想改昵称**，`bio` 字段没有传——应当**保持数据库原有的 `bio` 不变**。
-- `{"display_name": "Bob", "bio": null}`：用户明确把 `bio` 设成了 `null`——应当**清空数据库里的 `bio` 字段**！
+### `PATCH` 局部更新：区分未传字段与显式 `null`
 
-如果你直接判断 `if payload.bio is not None:`，就完全无法支持“把个人简介清空”的操作！Pydantic v2 为每个实例维护了 **`model_fields_set`** 集合（精准记录本次输入中显式出现的字段名），配合 `model_dump(exclude_unset=True)` 即可一举攻克这个经典难题：
+设计部分更新接口时，客户端载荷需要表达三种不同语义：
+
+- **未提供字段**（`{}`）：保持数据库原有值不变；
+- **显式传入 `null`**（`{"note": null}`）：清空原有字段；
+- **提供具体值**（`{"retry_limit": 0}` 或 `{"note": "人工复核"}`）：替换为新值。
+
+单看模型实例的属性值，前两种情况都表现为 `None`。Pydantic v2 为每个实例维护了 `model_fields_set` 集合，精确记录本次输入中显式出现的字段名，配合 `model_dump(exclude_unset=True)` 可以完整保留这三种意图：
 
 ```python
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
-class ProfilePatch(BaseModel):
-    display_name: str | None = None
-    bio: str | None = None
+class TaskPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str | None = None
+    retry_limit: int = Field(default=0, ge=0, strict=True)
 
 
-# 场景 A：只改昵称，未传 bio
-patch_a = ProfilePatch.model_validate({"display_name": "Bob"})
-assert patch_a.model_fields_set == {"display_name"}
-assert patch_a.model_dump(exclude_unset=True) == {"display_name": "Bob"}
-
-# 场景 B：显式传 bio=None，意图清空简介
-patch_b = ProfilePatch.model_validate({"display_name": "Bob", "bio": None})
-assert patch_b.model_fields_set == {"display_name", "bio"}
-assert patch_b.model_dump(exclude_unset=True) == {"display_name": "Bob", "bio": None}
-
-# 模拟应用到现有数据库记录
-db_record: dict[str, str | None] = {"display_name": "Alice", "bio": "Python Engineer"}
-db_record.update(patch_a.model_dump(exclude_unset=True))
-assert db_record == {"display_name": "Bob", "bio": "Python Engineer"}  # bio 原封不动
-
-db_record.update(patch_b.model_dump(exclude_unset=True))
-assert db_record == {"display_name": "Bob", "bio": None}  # bio 被显式清空
-print("PATCH 局部更新区分缺失与 null 验证通过:", db_record)
+for payload in [{}, {"note": None}, {"retry_limit": 0}, {"note": "人工复核"}]:
+    patch = TaskPatch.model_validate(payload)
+    print(sorted(patch.model_fields_set), "->", patch.model_dump(exclude_unset=True))
 ```
 
----
+输出：
 
-## 自定义校验器、`TypeAdapter` 与判别联合
+```text
+[] -> {}
+['note'] -> {'note': None}
+['retry_limit'] -> {'retry_limit': 0}
+['note'] -> {'note': '人工复核'}
+```
 
-### `@field_validator` 三种模式与 `@model_validator` 跨字段不变量
+如果导出时误用 `exclude_none=True`，显式清空 `{"note": None}` 会被过滤掉；如果误用 `exclude_defaults=True`，显式把 `retry_limit` 重置为 `0` 的意图也会丢失。将其应用到现有记录时，直接合并 `patch.model_dump(exclude_unset=True)` 即可：
 
-当内置 `Field` 约束不足以表达业务规则时，Pydantic v2 提供两层声明式校验钩子：
+```python
+record: dict[str, object] = {"note": "待跟进", "retry_limit": 3}
 
-1. **单字段校验 `@field_validator("field_name", mode=...)`**：
-   - `mode="before"`：在 Pydantic 内置类型解析**之前**运行，接手原始未清洗输入（例如把逗号分隔字符串 `"a, b"` 拆成 `["a", "b"]`，再交给 Pydantic 按 `list[str]` 继续校验）。
-   - `mode="after"`（默认且最推荐）：在 Pydantic 内置类型转换和基础约束通过**之后**运行，此时收到的参数已经保证是强类型的 Python 对象，代码更安全简洁。
-   - `mode="wrap"`：洋葱包裹模式，可同时控制内层校验前后的逻辑与异常改写。
-2. **跨字段模型级校验 `@model_validator(mode="after")`**：用于表达多字段之间的**业务不变量（Invariant）**，例如“结束时间必须晚于开始时间”、“开启分期付款时必须指定期数”。
+patch_a = TaskPatch.model_validate({"retry_limit": 0})
+record.update(patch_a.model_dump(exclude_unset=True))
+print("仅修改 retry_limit:", record)
+
+patch_b = TaskPatch.model_validate({"note": None})
+record.update(patch_b.model_dump(exclude_unset=True))
+print("显式清空 note:", record)
+```
+
+输出：
+
+```text
+仅修改 retry_limit: {'note': '待跟进', 'retry_limit': 0}
+显式清空 note: {'note': None, 'retry_limit': 0}
+```
+
+## 自定义校验、`TypeAdapter` 与判别联合 { #typeadapter }
+
+### `@field_validator` 与 `@model_validator`
+
+内置 `Field` 约束满足单字段范围或正则校验；当需要做输入预处理或检查跨字段关系（如结束时间必须晚于开始时间）时，使用声明式校验装饰器：
+
+- **`@field_validator("field", mode=...)`**（通常配合 `@classmethod`）：
+  - `mode="before"`：在内置类型转换**之前**接手原始输入（如将逗号分隔字符串拆成列表，再交给 Pydantic 按 `list[str]` 继续校验）。
+  - `mode="after"`（默认）：在内置类型校验通过**之后**运行，收到的参数已是强类型对象，适合规范化与业务检查。
+  - `mode="wrap"`：包裹内层校验函数，可同时干预校验前输入、校验后输出或改写异常。
+  - `mode="plain"`：完全替代内层默认校验逻辑。
+- **`@model_validator(mode="after")`**（实例方法，返回 `self`）：所有字段校验完成后执行，用来维护跨字段业务不变量；若需在模型解析前统一整理原始字典，可使用 `mode="before"`（类方法）。
 
 ```python
 from datetime import datetime
@@ -258,7 +289,6 @@ class PromotionWindow(BaseModel):
     @field_validator("tags", mode="before")
     @classmethod
     def split_csv_tags(cls, value: object) -> object:
-        # 兼容前端/配置传入逗号分隔字符串，转为列表后继续走 list[str] 校验
         if isinstance(value, str):
             return [part.strip().lower() for part in value.split(",") if part.strip()]
         return value
@@ -266,7 +296,6 @@ class PromotionWindow(BaseModel):
     @field_validator("tags", mode="after")
     @classmethod
     def deduplicate_tags(cls, value: list[str]) -> list[str]:
-        # 此时 value 已保证是 list[str]
         return list(dict.fromkeys(value))
 
     @model_validator(mode="after")
@@ -284,7 +313,7 @@ promo = PromotionWindow.model_validate(
         "end_at": "2026-05-07T23:59:59Z",
     }
 )
-assert promo.tags == ["python", "api"]
+print("去重后的 tags:", promo.tags)
 
 try:
     PromotionWindow.model_validate(
@@ -295,17 +324,26 @@ try:
         }
     )
 except ValidationError as err:
-    print("跨字段不变量拦截:", err.errors()[0]["msg"])
+    print("跨字段校验拦截:", err.errors()[0]["msg"])
+```
+
+输出：
+
+```text
+去重后的 tags: ['python', 'api']
+跨字段校验拦截: Value error, end_at 必须严格晚于 start_at
 ```
 
 ### `TypeAdapter` 与判别联合（Discriminated Union）
 
-并不是所有数据都需要强行套一层 `BaseModel` 外壳——比如外部接口直接返回顶层 JSON 数组 `[{"sku": ...}, ...]`、配置映射 `dict[str, float]`，或者 Webhook 推送的多态事件流。
+并非所有接口载荷都是顶层 JSON 对象，例如批量接口可能直接收发顶层 JSON 数组 `[{...}, {...}]`，配置可能是 `dict[str, float]`，或者需要直接校验 `TypedDict`、`dataclass` 与联合类型。**`TypeAdapter`** 能把任意 Python 类型编译为可复用的 Rust 校验与序列化器。
 
-**`TypeAdapter`** 可以将任意 Python 类型（包括 `list[T]`、`dict[K, V]`、`TypedDict`、`dataclass` 与联合类型）编译为复用式的 Rust 校验与序列化器。更进一步，对于多态联合类型，务必使用 **`Field(discriminator="kind")`**（判别联合）：
+面对多态联合类型（如同一个 Webhook 端点接收多种事件），优先使用带 `Field(discriminator="kind")` 的**判别联合**：
 
-- **普通 `Union[EventA, EventB, EventC]`**：Pydantic 不得不逐个分支尝试解析，既慢又会在报错时吐出所有分支的一大堆噪音错误。
-- **判别联合 `Annotated[EventA | EventB, Field(discriminator="kind")]`**：Rust 核心直接读取 `kind` 字段做 `O(1)` 哈希分派，只校验命中的那一个分支，性能极高且错误消息一针见血！
+- **普通联合 `EventA | EventB | EventC`**：校验器需要逐分支尝试，既增加额外开销，又会在报错时把所有失败分支的错误一并输出。
+- **判别联合 `Annotated[EventA | EventB, Field(discriminator="kind")]`**：`pydantic-core` 先读取 `kind` 字段做 `O(1)` 哈希分派，只校验命中的那一个分支，错误信息精准指向实际出错的字段。
+
+> 构建 `TypeAdapter(SomeType)` 时需要分析类型注解并编译 Rust `CoreSchema`。应将其创建在模块级或初始化阶段长期复用，不要在路由函数或高频循环内部重复实例化。
 
 ```python
 from typing import Annotated, Literal
@@ -324,14 +362,13 @@ class OrderRefundedEvent(BaseModel):
     reason: str = Field(min_length=1)
 
 
-# 判别联合：O(1) 按 kind 分派到具体事件模型
 WebhookEvent = Annotated[
     OrderPaidEvent | OrderRefundedEvent,
     Field(discriminator="kind"),
 ]
 
-# 在模块级创建一次 TypeAdapter 并全局复用（避免在请求热路径反复编译 CoreSchema！）
-event_batch_adapter: TypeAdapter[list[WebhookEvent]] = TypeAdapter(list[WebhookEvent])
+# 模块级创建并复用 TypeAdapter
+EVENT_BATCH_ADAPTER: TypeAdapter[list[WebhookEvent]] = TypeAdapter(list[WebhookEvent])
 
 raw_json = """
 [
@@ -339,38 +376,43 @@ raw_json = """
   {"kind": "order.refunded", "order_id": "ord_2", "reason": "user_cancelled"}
 ]
 """
-events = event_batch_adapter.validate_json(raw_json)
-assert isinstance(events[0], OrderPaidEvent)
-assert isinstance(events[1], OrderRefundedEvent)
+events = EVENT_BATCH_ADAPTER.validate_json(raw_json)
+print("解析类型:", [type(e).__name__ for e in events])
 
 try:
-    event_batch_adapter.validate_python([{"kind": "order.paid", "order_id": "ord_3", "amount_cents": -10}])
+    EVENT_BATCH_ADAPTER.validate_python(
+        [{"kind": "order.paid", "order_id": "ord_3", "amount_cents": -10}]
+    )
 except ValidationError as err:
-    # 精准定位到第 0 项的 amount_cents，绝不混入 OrderRefundedEvent 的无关报错！
-    assert len(err.errors()) == 1
-    assert err.errors()[0]["loc"] == (0, "order.paid", "amount_cents")
-    print("判别联合精准报错位置:", err.errors()[0]["loc"], err.errors()[0]["msg"])
+    first = err.errors(include_url=False, include_input=False)[0]
+    print("错误数量:", len(err.errors()), "定位:", first["loc"], "说明:", first["msg"])
 ```
 
-!!! tip "性能要点：复用 `TypeAdapter` 实例"
-    创建 `TypeAdapter(SomeType)` 时会分析类型注解并编译 Rust `CoreSchema`，有一定初始化开销。**务必将其定义为模块级常量或在类初始化时创建一次并复用**，不要放在高频循环或路由函数内部每次请求都重新 `TypeAdapter(...)`。
+输出：
 
----
+```text
+解析类型: ['OrderPaidEvent', 'OrderRefundedEvent']
+错误数量: 1 定位: (0, 'order.paid', 'amount_cents') 说明: Input should be greater than 0
+```
 
-## 错误结构、高性能序列化与 JSON Schema
+## 错误结构、序列化与 JSON Schema { #json-schema }
 
-### 解析 `ValidationError.errors()`
+### 解析与脱敏 `ValidationError.errors()`
 
-当校验失败时，`ValidationError.errors(include_url=False)` 返回结构化的字典列表，每条错误精准包含：
+校验失败时，`ValidationError.errors()` 返回结构化错误列表，每项包含四个常用键：
 
-- **`loc`**：字段路径元组，如 `("items", 1, "quantity")` 表示 `items[1].quantity`；
-- **`type`**：稳定的机器可读错误码，如 `"greater_than"`、`"missing"`、`"string_pattern_mismatch"`；
-- **`msg`**：可读错误说明；
-- **`input`**：触发错误的原始输入值（注意：记录日志或返回公网前，若涉及密码等敏感字段，应避免原样回显 `input`，可传 `include_input=False`）。
+- `loc`：字段路径元组，例如 `("items", 1, "quantity")` 对应 `items[1].quantity`；
+- `type`：稳定的机器可读错误码，例如 `"greater_than"`、`"missing"`、`"string_pattern_mismatch"`；
+- `msg`：面向阅读的错误说明；
+- `input`：触发失败的原始输入值。
 
-### 高性能序列化、`by_alias` 与 `@computed_field`
+向公网返回错误或写入集中日志前，若模型包含密码、密钥或敏感个人信息，应传入 `include_input=False`（以及按需传 `include_url=False`），防止原始敏感值被原样回显。
 
-Python 内部遵循 `snake_case` 命名，而不少前端或第三方规范偏好 `camelCase` JSON 键名。通过 `alias_generator=to_camel` 与 `populate_by_name=True` 可以优雅双向适配；需要输出派生计算字段（例如商品行小计 `subtotal_cents`）时，使用 `@computed_field` 即可让其在 `model_dump()`、`model_dump_json()` 和 `model_json_schema()` 中原生可见：
+### 别名映射、`@computed_field` 与自定义序列化
+
+Python 代码通常使用 `snake_case`，而许多 JSON 接口规范采用 `camelCase`。通过 `alias_generator=to_camel` 配合 `populate_by_name=True`（Pydantic 2.11+ 还提供更细粒度的 `validate_by_name=True` 与 `validate_by_alias=True`），可以让模型同时接受两种命名输入，并在导出时通过 `by_alias=True` 统一输出驼峰格式。
+
+需要输出派生字段（例如商品行小计）时，在 `@property` 上叠加 `@computed_field`，该属性就会自动出现在 `model_dump()`、`model_dump_json()` 和 `model_json_schema()` 中；若需控制单个字段的序列化格式（例如格式化小数或遮蔽敏感字段），可使用 `@field_serializer`。
 
 ```python
 from pydantic import BaseModel, ConfigDict, Field, computed_field
@@ -380,7 +422,7 @@ from pydantic.alias_generators import to_camel
 class CartLine(BaseModel):
     model_config = ConfigDict(
         alias_generator=to_camel,
-        populate_by_name=True,  # 允许同时接受 snake_case 和 camelCase 输入
+        populate_by_name=True,  # 允许同时以 snake_case 和 camelCase 传入
     )
 
     product_sku: str
@@ -394,21 +436,23 @@ class CartLine(BaseModel):
 
 
 line = CartLine.model_validate({"productSku": "KB-0001", "unitPriceCents": 19900, "quantity": 2})
-assert line.subtotal_cents == 39800
-
-# by_alias=True 直接走 Rust 序列化为 camelCase JSON
-json_out = line.model_dump_json(by_alias=True)
-assert '"productSku":"KB-0001"' in json_out
-assert '"subtotalCents":39800' in json_out
-print("Rust 高性能序列化输出:", json_out)
+print("小计:", line.subtotal_cents)
+print("camelCase JSON:", line.model_dump_json(by_alias=True))
 ```
 
-### 一键生成 JSON Schema（驱动 OpenAPI 与 LLM 结构化输出）
+输出：
 
-任意 `BaseModel` 调用 `model_json_schema()`（或 `TypeAdapter.json_schema()`）即可导出标准 **JSON Schema Draft 2020-12** 字典。这一能力有两大核心应用场景：
+```text
+小计: 39800
+camelCase JSON: {"productSku":"KB-0001","unitPriceCents":19900,"quantity":2,"subtotalCents":39800}
+```
 
-1. **FastAPI 自动文档**：FastAPI 读取路由入参和 `response_model` 的 JSON Schema，直接拼装成交互式 OpenAPI 3.1 文档与 TypeScript / Go 客户端 SDK 生成源。
-2. **大模型结构化输出（Structured Outputs / Tool Calling）**：把 `ExtractionResult.model_json_schema()` 传给 LLM API 的 `response_format` 或工具定义，让模型按强约束输出 JSON，再用 `ExtractionResult.model_validate_json(...)` 验收入库。
+### 导出 JSON Schema 2020-12
+
+任意 `BaseModel` 调用 `model_json_schema()`（或 `TypeAdapter.json_schema()`）都会生成标准 **JSON Schema Draft 2020-12** 字典，主要服务于两个高频场景：
+
+1. **FastAPI 自动文档与 SDK 生成**：FastAPI 根据路由参数与 `response_model` 的 JSON Schema 自动生成 OpenAPI 3.1 规范，供交互式文档与 TypeScript / Go 客户端代码生成器消费。
+2. **大模型结构化输出与工具定义**：将 `model_json_schema()` 传给 LLM API 的 `response_format` 或工具参数描述，再用 `model_validate_json(...)` 对模型输出执行严格验收。
 
 ```python
 import json
@@ -416,217 +460,242 @@ from pydantic import BaseModel, Field
 
 
 class InvoiceExtract(BaseModel):
-    """供 LLM Structured Outputs 使用的发票信息抽取契约。"""
-
     invoice_no: str = Field(description="发票编号")
     total_cents: int = Field(gt=0, description="含税总金额（单位：分）")
     currency: str = Field(default="CNY", pattern=r"^[A-Z]{3}$")
 
 
 schema = InvoiceExtract.model_json_schema()
-assert schema["type"] == "object"
-assert set(schema["required"]) == {"invoice_no", "total_cents"}
-print("生成的 JSON Schema 摘要:", json.dumps(schema["properties"], ensure_ascii=False))
+print("必填字段:", schema["required"])
+print("属性定义:", json.dumps(schema["properties"], ensure_ascii=False))
 ```
 
----
+输出：
 
-## 练习与实战
+```text
+必填字段: ['invoice_no', 'total_cents']
+属性定义: {"invoice_no": {"description": "发票编号", "title": "Invoice No", "type": "string"}, "total_cents": {"description": "含税总金额（单位：分）", "exclusiveMinimum": 0, "title": "Total Cents", "type": "integer"}, "currency": {"default": "CNY", "pattern": "^[A-Z]{3}$", "title": "Currency", "type": "string"}}
+```
 
-### 练习 1：实现支持“缺失 vs `null`”的安全用户资料 PATCH 合并函数
+## 习题 { #_1 }
 
-请定义一个 Pydantic v2 模型 `AccountPatch`，仅允许修改 `nickname`（非空字符串，长度 1–30）、`email`（匹配基础邮箱格式，允许设为 `None` 表示解绑）和 `bio`（长度 ≤ 160，允许设为 `None`），并禁止任何未声明字段（防止攻击者注入 `is_superuser`）。再编写函数 `apply_patch(current: dict[str, object], raw_payload: dict[str, object]) -> dict[str, object]`，验证：
+??? question "习题 1：实现区分“未传”与“显式 `null`”且禁止清空必填字段的 `AccountPatch`"
 
-1. 只传 `{"nickname": "Neo"}` 时，`email` 与 `bio` 保持原值；
-2. 传 `{"bio": None}` 时，`bio` 被显式清空为 `None`；
-3. 传 `{"nickname": None}` 时，因 `nickname` 不允许清空（不可为 `None`）而抛出 `ValidationError`；
-4. 传 `{"is_superuser": True}` 时被 `extra="forbid"` 拦截。
+    定义 Pydantic v2 模型 `AccountPatch`，仅允许更新：
 
-??? success "点击查看答案与解析"
-    **核心思路**：关键技巧在于 `nickname` 如果既想在 PATCH 中“可选不传”，又想“一旦传了就绝不能是 `None`”，只需声明 `nickname: str = Field(default="", ...)` 或者在 `@field_validator` / `model_fields_set` 中拒绝显式 `None`；更清晰的做法是让 `nickname: str | None = None` 搭配验证器禁止将其显式置为 `None`，并利用 `model_dump(exclude_unset=True)` 仅提取调用方真正传入的键。
+    - `nickname`：长度 1–30 的字符串，可不传，但一旦传入不能为 `None`；
+    - `email`：匹配基本邮箱格式，可不传，允许传入 `None` 表示解绑；
+    - `bio`：长度不超过 160，可不传，允许传入 `None` 表示清空；
+    - 禁止任何未声明字段（防止注入 `is_superuser`）。
 
-    ```python
-    from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+    再编写 `apply_patch(current, raw_payload)`，展示四种场景的处理结果：只改 `nickname`、清空 `bio`、尝试将 `nickname` 设为 `None`、以及传入多余字段 `is_superuser`。
 
+    ??? note "参考解答"
 
-    class AccountPatch(BaseModel):
-        model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+        Pydantic v2 中 `validate_default` 默认为 `False`：把 `nickname` 声明为 `str | None = Field(default=None, ...)` 并添加 `@field_validator("nickname")` 拒绝 `None` 时，调用方未传 `nickname` 不会触发校验器，而显式传入 `{"nickname": None}` 会被拦截。再配合 `model_dump(exclude_unset=True)` 合并到原记录：
 
-        nickname: str | None = Field(default=None, min_length=1, max_length=30)
-        email: str | None = Field(default=None, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-        bio: str | None = Field(default=None, max_length=160)
-
-        @field_validator("nickname")
-        @classmethod
-        def nickname_cannot_be_null(cls, value: str | None) -> str:
-            if value is None:
-                raise ValueError("nickname 不允许设为 null")
-            return value
+        ```python
+        from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
-    def apply_patch(current: dict[str, object], raw_payload: dict[str, object]) -> dict[str, object]:
-        patch = AccountPatch.model_validate(raw_payload)
-        updated = dict(current)
-        updated.update(patch.model_dump(exclude_unset=True))
-        return updated
+        class AccountPatch(BaseModel):
+            model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+            nickname: str | None = Field(default=None, min_length=1, max_length=30)
+            email: str | None = Field(default=None, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+            bio: str | None = Field(default=None, max_length=160)
+
+            @field_validator("nickname")
+            @classmethod
+            def nickname_cannot_be_null(cls, value: str | None) -> str:
+                if value is None:
+                    raise ValueError("nickname 不允许设为 null")
+                return value
 
 
-    user = {"id": 7, "nickname": "Alice", "email": "alice@example.com", "bio": "Backend Dev"}
-
-    # 1. 仅改 nickname，保留 email 和 bio
-    u1 = apply_patch(user, {"nickname": "  Neo  "})
-    assert u1 == {"id": 7, "nickname": "Neo", "email": "alice@example.com", "bio": "Backend Dev"}
-
-    # 2. 显式清空 bio
-    u2 = apply_patch(u1, {"bio": None})
-    assert u2["bio"] is None and u2["email"] == "alice@example.com"
-
-    # 3. 试图将必填语义的 nickname 清空为 null -> 拦截
-    try:
-        apply_patch(u2, {"nickname": None})
-    except ValidationError:
-        pass
-    else:
-        raise AssertionError("应拒绝将 nickname 设为 None")
-
-    # 4. 试图批量赋值越权注入 is_superuser -> 拦截
-    try:
-        apply_patch(u2, {"is_superuser": True})
-    except ValidationError as err:
-        assert err.errors()[0]["type"] == "extra_forbidden"
-    else:
-        raise AssertionError("应拦截未声明的 extra 字段")
-
-    print("PATCH 模型边界测试全部通过:", u2)
-    ```
-
-### 练习 2：使用 `TypeAdapter` 与判别联合解析多态支付回调事件
-
-某支付网关通过同一个 Webhook 端点推送三种 JSON 事件：
-
-- `kind="charge.succeeded"`：含 `charge_id: str`、`amount_cents: int`（> 0）；
-- `kind="charge.failed"`：含 `charge_id: str`、`error_code: str`；
-- `kind="payout.settled"`：含 `payout_id: str`、`bank_last4: str`（严格 4 位数字）。
-
-请定义判别联合类型 `GatewayEvent` 和复用式 `TypeAdapter`，实现事件批量校验函数 `parse_webhook_batch(raw_json: str) -> list[GatewayEvent]`，并验证当批量 JSON 中某条事件金额非法时，`ValidationError` 不会泄露其他事件分支的噪音错误且能精确定位索引与字段。
-
-??? success "点击查看答案与解析"
-    **核心思路**：为每个事件模型使用 `Literal[...]` 标注不可变的 `kind` 判别字段，通过 `Annotated[A | B | C, Field(discriminator="kind")]` 构建判别联合，再用模块级 `TypeAdapter(list[GatewayEvent])` 直接调用 `validate_json` 走 Rust 高速解析。
-
-    ```python
-    from typing import Annotated, Literal
-    from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+        def apply_patch(current: dict[str, object], raw_payload: dict[str, object]) -> dict[str, object]:
+            patch = AccountPatch.model_validate(raw_payload)
+            updated = dict(current)
+            updated.update(patch.model_dump(exclude_unset=True))
+            return updated
 
 
-    class ChargeSucceeded(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-        kind: Literal["charge.succeeded"]
-        charge_id: str
-        amount_cents: int = Field(gt=0)
-
-
-    class ChargeFailed(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-        kind: Literal["charge.failed"]
-        charge_id: str
-        error_code: str = Field(min_length=1)
-
-
-    class PayoutSettled(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-        kind: Literal["payout.settled"]
-        payout_id: str
-        bank_last4: str = Field(pattern=r"^\d{4}$")
-
-
-    GatewayEvent = Annotated[
-        ChargeSucceeded | ChargeFailed | PayoutSettled,
-        Field(discriminator="kind"),
-    ]
-    BATCH_ADAPTER: TypeAdapter[list[GatewayEvent]] = TypeAdapter(list[GatewayEvent])
-
-
-    def parse_webhook_batch(raw_json: str) -> list[GatewayEvent]:
-        return BATCH_ADAPTER.validate_json(raw_json)
-
-
-    valid_payload = """
-    [
-      {"kind": "charge.succeeded", "charge_id": "ch_1", "amount_cents": 1200},
-      {"kind": "charge.failed", "charge_id": "ch_2", "error_code": "card_declined"},
-      {"kind": "payout.settled", "payout_id": "po_9", "bank_last4": "4242"}
-    ]
-    """
-    parsed = parse_webhook_batch(valid_payload)
-    assert len(parsed) == 3 and isinstance(parsed[2], PayoutSettled)
-
-    bad_payload = '[{"kind": "payout.settled", "payout_id": "po_9", "bank_last4": "42AB"}]'
-    try:
-        parse_webhook_batch(bad_payload)
-    except ValidationError as err:
-        errs = err.errors(include_url=False, include_input=False)
-        assert len(errs) == 1
-        assert errs[0]["loc"] == (0, "payout.settled", "bank_last4")
-        print("判别联合精准拦截:", errs[0])
-    else:
-        raise AssertionError("预期应拦截非法 bank_last4")
-    ```
-
-### 练习 3：将 Pydantic `ValidationError` 转换为脱敏的 RFC 9457 错误体
-
-上一章我们介绍了 RFC 9457 Problem Details。请编写一个通用转换函数 `validation_error_to_problem(exc: ValidationError, *, instance: str, request_id: str) -> dict[str, object]`，将任意 `ValidationError` 映射为符合 RFC 9457 的 `422` 字典，要求：
-
-1. 每条字段错误包含 `"field"`（用 `.` 拼接 `loc` 元组，如 `"items.0.quantity"`）、`"code"`（对应 `err["type"]`）和 `"message"`（对应 `err["msg"]`）；
-2. **绝不回显原始输入 `input`**，避免用户提交的非法密码或敏感 Token 被原样打印到错误响应与日志中。
-
-??? success "点击查看答案与解析"
-    **核心思路**：调用 `exc.errors(include_url=False, include_input=False)` 从源头关闭原始输入值导出，再把元组形式的 `loc` 统一映射为点分路径字符串，形成前后端通用的机器可读校验错误数组。
-
-    ```python
-    from pydantic import BaseModel, Field, ValidationError
-
-
-    def validation_error_to_problem(
-        exc: ValidationError,
-        *,
-        instance: str,
-        request_id: str,
-    ) -> dict[str, object]:
-        field_errors = [
-            {
-                "field": ".".join(str(part) for part in err["loc"]),
-                "code": err["type"],
-                "message": err["msg"],
-            }
-            for err in exc.errors(include_url=False, include_input=False)
-        ]
-        return {
-            "type": "https://api.example.com/problems/validation-error",
-            "title": "Request Validation Failed",
-            "status": 422,
-            "detail": f"请求体存在 {len(field_errors)} 处校验错误。",
-            "instance": instance,
-            "request_id": request_id,
-            "errors": field_errors,
+        user: dict[str, object] = {
+            "id": 7,
+            "nickname": "Alice",
+            "email": "alice@example.com",
+            "bio": "Backend Dev",
         }
 
+        u1 = apply_patch(user, {"nickname": "  Neo  "})
+        print("只改昵称:", u1)
 
-    class SignupPayload(BaseModel):
-        username: str = Field(min_length=3)
-        password: str = Field(min_length=12)
+        u2 = apply_patch(u1, {"bio": None})
+        print("清空简介:", u2)
+
+        for label, bad in [
+            ("清空 nickname", {"nickname": None}),
+            ("注入越权字段", {"is_superuser": True}),
+        ]:
+            try:
+                apply_patch(u2, bad)
+            except ValidationError as err:
+                print(f"{label} -> 拦截类型: {err.errors()[0]['type']}")
+        ```
+
+        输出：
+
+        ```text
+        只改昵称: {'id': 7, 'nickname': 'Neo', 'email': 'alice@example.com', 'bio': 'Backend Dev'}
+        清空简介: {'id': 7, 'nickname': 'Neo', 'email': 'alice@example.com', 'bio': None}
+        清空 nickname -> 拦截类型: value_error
+        注入越权字段 -> 拦截类型: extra_forbidden
+        ```
+
+??? question "习题 2：用 `TypeAdapter` 与判别联合解析批量支付回调事件"
+
+    某支付网关通过同一 Webhook 端点批量推送三种事件：
+
+    - `kind="charge.succeeded"`：含 `charge_id: str`、`amount_cents: int`（`> 0`）；
+    - `kind="charge.failed"`：含 `charge_id: str`、`error_code: str`（非空）；
+    - `kind="payout.settled"`：含 `payout_id: str`、`bank_last4: str`（严格 4 位数字）。
+
+    请定义判别联合 `GatewayEvent` 和复用式 `TypeAdapter`，实现 `parse_webhook_batch(raw_json: str) -> list[GatewayEvent]`，并验证遇到非法 `bank_last4` 时只返回匹配分支的精确错误路径。
+
+    ??? note "参考解答"
+
+        为每个事件模型使用 `Literal[...]` 标注 `kind`，组合为 `Annotated[A | B | C, Field(discriminator="kind")]`，在模块级创建 `TypeAdapter(list[GatewayEvent])` 并调用 `validate_json`：
+
+        ```python
+        from typing import Annotated, Literal
+        from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 
-    try:
-        SignupPayload.model_validate({"username": "a", "password": "short_pw"})
-    except ValidationError as exc:
-        problem = validation_error_to_problem(
-            exc,
-            instance="/v1/auth/signup",
-            request_id="req_xyz_99",
-        )
-        assert problem["status"] == 422
-        # 确保明文密码绝未出现在序列化后的错误字典中
-        assert "short_pw" not in str(problem)
-        assert [e["field"] for e in problem["errors"]] == ["username", "password"]  # type: ignore[union-attr]
-        print("脱敏后的 RFC 9457 校验错误:", problem)
-    ```
+        class ChargeSucceeded(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            kind: Literal["charge.succeeded"]
+            charge_id: str
+            amount_cents: int = Field(gt=0)
+
+
+        class ChargeFailed(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            kind: Literal["charge.failed"]
+            charge_id: str
+            error_code: str = Field(min_length=1)
+
+
+        class PayoutSettled(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            kind: Literal["payout.settled"]
+            payout_id: str
+            bank_last4: str = Field(pattern=r"^\d{4}$")
+
+
+        GatewayEvent = Annotated[
+            ChargeSucceeded | ChargeFailed | PayoutSettled,
+            Field(discriminator="kind"),
+        ]
+        BATCH_ADAPTER: TypeAdapter[list[GatewayEvent]] = TypeAdapter(list[GatewayEvent])
+
+
+        def parse_webhook_batch(raw_json: str) -> list[GatewayEvent]:
+            return BATCH_ADAPTER.validate_json(raw_json)
+
+
+        valid_payload = """
+        [
+          {"kind": "charge.succeeded", "charge_id": "ch_1", "amount_cents": 1200},
+          {"kind": "charge.failed", "charge_id": "ch_2", "error_code": "card_declined"},
+          {"kind": "payout.settled", "payout_id": "po_9", "bank_last4": "4242"}
+        ]
+        """
+        parsed = parse_webhook_batch(valid_payload)
+        print("合法批次:", [type(item).__name__ for item in parsed])
+
+        bad_payload = '[{"kind": "payout.settled", "payout_id": "po_9", "bank_last4": "42AB"}]'
+        try:
+            parse_webhook_batch(bad_payload)
+        except ValidationError as err:
+            errs = err.errors(include_url=False, include_input=False)
+            print("错误条数:", len(errs), "首条错误:", errs[0])
+        ```
+
+        输出：
+
+        ```text
+        合法批次: ['ChargeSucceeded', 'ChargeFailed', 'PayoutSettled']
+        错误条数: 1 首条错误: {'type': 'string_pattern_mismatch', 'loc': (0, 'payout.settled', 'bank_last4'), 'msg': "String should match pattern '^\\d{4}$'", 'ctx': {'pattern': '^\\d{4}$'}}
+        ```
+
+??? question "习题 3：将 `ValidationError` 转换为脱敏的 RFC 9457 错误体"
+
+    编写函数 `validation_error_to_problem(exc: ValidationError, *, instance: str, request_id: str) -> dict[str, object]`，将任意 Pydantic `ValidationError` 转为 `422` 的 RFC 9457 字典，要求：
+
+    1. 每条字段错误包含 `"field"`（用 `.` 拼接 `loc` 元组，如 `"items.0.quantity"`）、`"code"`（对应 `type`）和 `"message"`（对应 `msg`）；
+    2. 不回显原始输入 `input`，防止短密码或敏感令牌出现在错误响应和日志中。
+
+    ??? note "参考解答"
+
+        调用 `exc.errors(include_url=False, include_input=False)` 关闭原始输入回显，再把元组路径规范为点分字段名：
+
+        ```python
+        from pydantic import BaseModel, Field, ValidationError
+
+
+        def validation_error_to_problem(
+            exc: ValidationError,
+            *,
+            instance: str,
+            request_id: str,
+        ) -> dict[str, object]:
+            field_errors = [
+                {
+                    "field": ".".join(str(part) for part in err["loc"]),
+                    "code": err["type"],
+                    "message": err["msg"],
+                }
+                for err in exc.errors(include_url=False, include_input=False)
+            ]
+            return {
+                "type": "https://api.example.com/problems/validation-error",
+                "title": "Request Validation Failed",
+                "status": 422,
+                "detail": f"请求体存在 {len(field_errors)} 处校验错误。",
+                "instance": instance,
+                "request_id": request_id,
+                "errors": field_errors,
+            }
+
+
+        class SignupPayload(BaseModel):
+            username: str = Field(min_length=3)
+            password: str = Field(min_length=12)
+
+
+        try:
+            SignupPayload.model_validate({"username": "a", "password": "short_pw"})
+        except ValidationError as exc:
+            problem = validation_error_to_problem(
+                exc,
+                instance="/v1/auth/signup",
+                request_id="req_xyz_99",
+            )
+            print("包含明文密码:", "short_pw" in str(problem))
+            print("脱敏错误体:", problem)
+        ```
+
+        输出：
+
+        ```text
+        包含明文密码: False
+        脱敏错误体: {'type': 'https://api.example.com/problems/validation-error', 'title': 'Request Validation Failed', 'status': 422, 'detail': '请求体存在 2 处校验错误。', 'instance': '/v1/auth/signup', 'request_id': 'req_xyz_99', 'errors': [{'field': 'username', 'code': 'string_too_short', 'message': 'String should have at least 3 characters'}, {'field': 'password', 'code': 'string_too_short', 'message': 'String should have at least 12 characters'}]}
+        ```
+
+## 参考资料
+
+- [Pydantic v2 官方文档](https://docs.pydantic.dev/latest/)
+- [Pydantic Validators 文档](https://docs.pydantic.dev/latest/concepts/validators/)
+- [Pydantic Serialization 文档](https://docs.pydantic.dev/latest/concepts/serialization/)
+- [Pydantic Strict Mode 文档](https://docs.pydantic.dev/latest/concepts/strict_mode/)
+- [Pydantic JSON Schema 文档](https://docs.pydantic.dev/latest/concepts/json_schema/)

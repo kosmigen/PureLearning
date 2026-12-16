@@ -1,15 +1,21 @@
 icon: lucide/star
 
 nav:
-  - overview.md
-  - 01-basics-and-object-model.md
-  - 02-builtin-types.md
-  - 03-control-flow.md
-  - 04-functions.md
-  - 05-oop-and-classes.md
-  - 06-data-model.md
-  - 07-iterators-and-context.md
-  - 08-exceptions.md
-  - 09-modules-and-packages.md
-  - 10-type-annotations.md
-  - 11-metaprogramming.md
+  - 进阶导读: reading-guide.md
+  - 对象与容器:
+      - 名字绑定、可变性与拷贝: 01-basics-and-object-model.md
+      - 内置数据类型与容器: 02-builtin-types.md
+      - 控制流与模式匹配: 03-control-flow.md
+  - 函数与迭代:
+      - 函数、闭包与装饰器: 04-functions.md
+      - 迭代器、生成器与上下文管理器: 07-iterators-and-context.md
+  - 类与数据模型:
+      - 面向对象进阶: 05-oop-and-classes.md
+      - 数据模型与魔术方法: 06-data-model.md
+  - 模块与类型:
+      - 08-exceptions.md
+      - 09-modules-and-packages.md
+      - 类型注解进阶: 10-type-annotations.md
+  - 深入语言机制:
+      - 反射、描述符与元编程: 11-metaprogramming.md
+      - 对象、类型与执行模型: overview.md

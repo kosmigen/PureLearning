@@ -1,0 +1,20 @@
+icon: lucide/sprout
+
+nav:
+  - 01-install.md
+  - 02-running.md
+  - 03-first-program.md
+  - 04-comments.md
+  - 05-variables.md
+  - 06-types.md
+  - 07-input-output.md
+  - 08-operators.md
+  - 09-strings.md
+  - 10-conditions.md
+  - 11-loops.md
+  - 12-lists.md
+  - 13-tuples.md
+  - 14-dictionaries.md
+  - 15-sets.md
+  - 16-functions.md
+  - 17-weekly-report.md

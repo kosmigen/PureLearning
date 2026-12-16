@@ -1,209 +1,184 @@
-# 本章导读
+# 通用编程
 
-如果说第一章 [Python 语言](../01-language/overview.md) 解决的是**“进程内存内部的对象如何组织与协作”**，那么本章 **通用编程（General Programming）** 解决的就是**“Python 程序如何跨越内存边界，安全、高效地与真实外部世界交互”**——包括清洗非结构化文本、处理全球时区、读写磁盘文件系统、编排外部进程、调度多核与异步并发、收发网络字节流以及持久化关系型数据。
+本栏目梳理 Python 标准库与常用工具在日常开发中的核心用法，覆盖文本处理、专用容器、日期时区、文件系统、序列化、进程交互、并发与网络通信以及本地存储。示例基于 Python 3.14（标准库语法普遍适用于 Python 3.12+）。
 
----
+如果你想先看一个完整的脚本示例，可以从[阅读记录](../00-language-basics/18-reading-log.md)或[自动化脚本](../05-applications/automation.md)入手，再按实际需求查阅下表中的专题。处理本地文件时，通常先读前两行即可覆盖大多数场景。
 
-## 从语言内核走向外部世界
+## 专题索引
 
-当数据一旦离开纯内存对象（如 `dict`、`list`），进入磁盘、管道、网卡或数据库时，程序的复杂度会立即发生质变。开发者必须直面四个核心工程问题：
+| 任务场景 | 相关内容 |
+| :--- | :--- |
+| 找到文件，按行读写 | [路径](04-filesystem-and-paths.md#pathlibpath) · [目录遍历](04-filesystem-and-paths.md#_3) · [流式读取](05-io-streams-and-serialization.md#_1) |
+| 清理文字，保存结果 | [文本处理](01-text-and-regex.md) · [正则表达式](01-text-and-regex.md#re) · [JSON、CSV、TOML](05-io-streams-and-serialization.md#json-jsonl-csv-toml) · [压缩归档](05-io-streams-and-serialization.md#_4) |
+| 统计频次，按时间整理 | [collections](02-collections-and-algorithms.md#collections) · [迭代工具](../01-language/07-iterators-and-context.md) · [日期与时区](03-datetime-and-timezone.md) |
+| 在终端运行工具 | [运行环境](07-os-processes-and-cli.md) · [子进程](07-os-processes-and-cli.md#subprocess) · [信号](07-os-processes-and-cli.md#signal) · [命令行参数](07-os-processes-and-cli.md#cli_1) |
+| 与其他程序通信 | [Socket](10-socket-and-network-protocols.md) · [TCP](10-socket-and-network-protocols.md#tcp-framing) · [UDP](10-socket-and-network-protocols.md#udp) · [HTTP](11-http-tls-and-websocket.md#http-urllibrequest-httpx) · [WebSocket](11-http-tls-and-websocket.md#websocket) |
+| 同时处理多份任务 | [线程](08-threading-and-multiprocessing.md#threading) · [进程](08-threading-and-multiprocessing.md#multiprocessing) · [执行器](08-threading-and-multiprocessing.md#concurrentfutures) · [asyncio](09-asyncio-and-structured-concurrency.md) |
+| 长期保存或核对数据 | [SQLite 与缓存](12-sqlite-and-local-caching.md) · [哈希摘要](06-crypto-hashing-and-random.md#hashlib) · [随机数](06-crypto-hashing-and-random.md#randomsecrets) |
 
-1. **表示与边界（Representation & Framing）**：内存里没有“粘包”和“乱码”，但磁盘和网络上只有连续的原始字节流（`bytes`）。你必须显式指定字符编码（UTF-8）、字节序（大端 / 小端）、时区基准（UTC）与消息分帧边界。
-2. **部分失败与原子性（Partial Failure & Atomicity）**：内存赋值几乎不会写出一半崩溃，但写文件可能断电、网络传输可能半途重置、批量写库可能中途违反约束。因此必须掌握临时文件原子替换（`os.replace`）、超时控制与数据库 ACID 事务。
-3. **资源生命周期（Resource Lifecycle）**：文件描述符（FD）、Socket 连接、子进程句柄和数据库连接都是操作系统内核管理的稀缺资源，泄漏会导致整个服务出现 `Too many open files` 或连接池枯竭。
-4. **等待与吞吐（Latency & Concurrency）**：一次内存访问仅需约 `100 ns`，而一次磁盘持久化或跨机房网络请求往往需要 `1 ms ~ 100 ms`（相差百万倍）。如何利用多线程、多进程或单线程事件循环（`asyncio`）把等待时间重叠起来，直接决定了系统的吞吐上限。
+## 从内存样本到真实文件
 
-```mermaid
-flowchart TB
-    subgraph App["Python 进程用户态 (User Space)"]
-        Core["纯内存对象与业务逻辑\n(str / dict / dataclass)"]
-        Std["标准库抽象与缓冲层\n(re / zoneinfo / io / asyncio / sqlite3)"]
-        Core <--> Std
-    end
+处理结构化文本时，尽量把“解析计算”与“文件读写”拆开。先编写接收类文件对象的纯函数，用 `io.StringIO` 在内存中验证边界条件，确认解析规则无误后再接入磁盘文件。
 
-    subgraph OS["操作系统内核与外部边界 (Kernel & External World)"]
-        FS["文件系统与块设备\n(pathlib / os / tempfile)"]
-        Proc["进程、信号与终端\n(subprocess / signal / tty)"]
-        Net["网络协议栈与 TLS\n(socket / selectors / ssl)"]
-        Clock["硬件时钟与熵源\n(time / secrets)"]
-    end
-
-    Std <--> FS
-    Std <--> Proc
-    Std <--> Net
-    Std <--> Clock
-```
-
----
-
-## “自带电池（Batteries Included）”标准库地图
-
-Python 之所以能在自动化运维、后端服务、数据管道与 AI 工程中成为通用胶水与主力语言，很大程度上归功于其覆盖面极广且随版本持续现代化的标准库体系：
-
-| 能力领域 | 现代核心模块（Python 3.12–3.14+） | 替代或淘汰的历史做法 |
-| :--- | :--- | :--- |
-| **文本与正则** | `re`、`unicodedata`、`textwrap`、`difflib` | 手写复杂下标切片、脆弱的字符串拼接解析 |
-| **专用容器与算法** | `collections`（`deque`/`Counter`）、`heapq`、`bisect`、`graphlib` | 用 `list.pop(0)` 做队列（`O(n)` 退化）、手写排序实现优先队列 |
-| **日期、时区与计时** | `datetime`（Aware UTC）、`zoneinfo`、`time.monotonic` / `perf_counter` | 已废弃的 `datetime.utcnow()`、第三方 `pytz` 的 `.localize()` 怪癖、用 `time.time()` 测耗时 |
-| **路径与文件系统** | `pathlib.Path`（含 3.12+ `Path.walk`）、`shutil`、`tempfile`、`os.replace` | `os.path.join` 字符串拼接、直接覆盖写目标配置文件 |
-| **流式 I/O 与序列化** | `io`、`json`、`csv`、`tomllib`、`struct`、`compression.zstd`（3.14+） | 一次性 `f.read()` 撑爆内存、不设 `filter` 直接解压不可信 `tar` 包 |
-| **密码学哈希与随机** | `hashlib`（含 `file_digest`）、`hmac.compare_digest`、`secrets`、`uuid`（含 3.14+ `uuid7`） | 用 `random` 生成验证码/Token、用 `==` 比对签名摘要 |
-| **进程、信号与 CLI** | `subprocess.run`（列表传参）、`signal`、`argparse`（或生态库 `Typer`） | `os.system()` 拼接字符串引发命令注入、`sys.argv` 手工切片解析 |
-| **并发、并行与异步** | `concurrent.futures`、`queue`、`asyncio.TaskGroup`、`asyncio.timeout` | 手工裸管 `Thread` 生命周期、在协程内误调同步阻塞 I/O |
-| **网络与本地持久化** | `socket`、`selectors`、`ssl`、`urllib` / `httpx`、`sqlite3`（WAL 模式） | 字符串拼接 SQL 引发注入、忽略 TCP 字节流分帧边界 |
-
----
-
-## I/O 模型与并发心智预热
-
-在进入后续文件、进程、并发与网络章节之前，先区分两组最容易混淆的基础概念：
-
-### 1. 用户态缓冲（User-space Buffering）vs 系统调用（Syscall）
-
-每次从用户态切换到操作系统内核态执行 `read()` / `write()` 系统调用都有固定上下文切换成本。因此 Python 的 `open()` 默认在用户态维护了一层缓冲区（通常 8 KB）：
+假设采集设备上报了一份 CSV，同一个站点可能出现多次：要求汇总各站点的读数总和、保留零值，并在遇到坏行时记录对应行号返回给调用方。
 
 ```python
-import io
+import csv
+from collections import Counter
+from io import StringIO
 
-# 查看当前平台默认缓冲区字节大小
-print("默认缓冲区大小:", io.DEFAULT_BUFFER_SIZE)
+
+def totals(file):
+    counts, bad = Counter(), []
+    reader = csv.DictReader(file)
+    if reader.fieldnames != ["site", "count"]:
+        raise ValueError("需要 site 和 count 两列")
+
+    for row in reader:
+        name = (row["site"] or "").strip()
+        try:
+            if not name or row["count"] is None or None in row:
+                raise ValueError("字段不完整")
+            value = int(row["count"])
+            if value < 0:
+                raise ValueError("读数为负")
+        except ValueError:
+            bad.append(reader.line_num)
+        else:
+            counts[name] += value
+
+    return dict(counts), bad
+
+
+sample = 'site,count\nA,8\n"B,东",0\nA,4\nC,?\n'
+print(totals(StringIO(sample)))
 ```
 
 输出：
 
 ```text
-默认缓冲区大小: 8192
+({'A': 12, 'B,东': 0}, [5])
 ```
 
-- 当你调用 `f.write("hello")` 时，数据往往还停留在 Python 进程的用户态内存缓冲区中，并未真正写入内核页缓存，更未落入物理磁盘；
-- 只有缓冲区写满、调用 `f.flush()`、正常退出 `with open(...)` 块，才会刷入操作系统内核；而要确保断电不丢数据，还需调用 `os.fsync(f.fileno())` 强制刷盘。
+这段逻辑把几个容易疏漏的边界交给了标准库和显式校验：
 
-### 2. 阻塞 / 非阻塞 vs 同步 / 异步，以及并发三模型选型
+- `"B,东"` 内部的逗号属于字段值而不是列分隔符，交给 `csv.DictReader` 可以按引号规则正确解析，不会像手写 `line.split(",")` 那样把列拆错；
+- 表头不符合预期会让整份文件的字段解释失去依据，因此直接抛出 `ValueError` 终止；
+- 当某一行列数多于表头时，`csv.DictReader` 会把多余列放到键 `None` 下，列数不足时缺失列的值为 `None`，通过检查 `None in row` 与 `row["count"] is None` 可以一并拦截；
+- 第 5 行的数量无法转为整数，函数将物理行号 `reader.line_num` 收集到 `bad` 列表中交由调用方处理（当字段内包含换行符时，`reader.line_num` 表示当前记录结束时读到的物理行号）。
 
-日常工程中面对高吞吐需求时，Python 提供了三套分工明确的并发工具：
+切换到真实磁盘文件时，解析函数 `totals` 不需要做任何改动，只需在外层补上路径定位、编码声明与上下文关闭：
 
-| 维度 | 多线程（`threading` / `ThreadPoolExecutor`） | 多进程（`multiprocessing` / `ProcessPoolExecutor`） | 异步协程（`asyncio`） |
-| :--- | :--- | :--- | :--- |
-| **调度主体** | 操作系统内核抢占式调度 | 操作系统内核抢占式调度（独立进程空间） | 用户态事件循环协作式调度（显式 `await` 让出） |
-| **单进程内存开销** | 中等（每线程独立系统栈，通常数 MB） | 较高（独立解释器与内存页，IPC 需序列化或共享内存） | **极低**（每 Task 仅数 KB 堆对象，轻松支撑上万并发连接） |
-| **标准构建下多核利用** | 受限于 GIL，同一时刻单核执行字节码（I/O 期间释放 GIL） | **原生绕过 GIL，跑满多核 CPU** | 单线程运行，不利用多核（可结合多进程 worker） |
-| **最佳适用场景** | **中低并发阻塞型 I/O**、复用不支持异步的传统同步库（数据库驱动、文件读写） | **CPU 密集型重计算**（图像编码、加解密、科学计算、AST 解析） | **高并发网络 I/O**（网关代理、海量 HTTP/WebSocket 连接、大模型并发流式请求） |
+```python
+from pathlib import Path
 
-!!! note "Python 3.13 / 3.14 自由线程（Free-Threading）补充"
+path = Path("counts.csv")
+with path.open(encoding="utf-8", newline="") as file:
+    counts, bad = totals(file)
+print(counts, bad)
+```
 
-    在启用实验性/可选的无 GIL 构建（如 `python3.14t`）时，多线程也能直接并行利用多核 CPU；但在标准默认构建中，“I/O 用 `asyncio` 或线程池、CPU 密集用进程池”依然是最稳健的工程基准准则。
+读写 CSV 文件时传入 `newline=""` 是 `csv` 模块的固定要求，它可以防止文本层与 `csv` 解析器重复处理换行符（在 Windows 上尤其明显）。
 
----
+## 需求扩展时的常见边界
 
-## 跨平台可移植性准则
+从单文件脚本演进到批处理工具或常驻服务时，错误往往出现在输入范围、时间边界、幂等性与并发共享上。下表总结了常见的需求变化及其检查方法：
 
-编写可在 Linux 服务器、macOS 开发机与 Windows 终端无缝运行的通用 Python 代码，务必遵守以下四条底线：
+| 需求变化 | 容易出错的地方 | 建议检查方式 |
+| :--- | :--- | :--- |
+| 输入从单文件变成整个目录 | 匹配到备份/临时文件、不同系统遍历顺序不一致 | 先打印实际命中的文件名列表，并在测试目录放入不该匹配的干扰文件 |
+| 按日统计带时区的事件 | 午夜附近记录落到错误自然日、混用 Naive 与 Aware 时间 | 构造同一瞬间的两个不同时区表示，验证汇总日期与差值是否一致 |
+| 中途失败后重新导入 | 同一批记录被重复累加，产生脏数据 | 对同一份输入连续执行两次导入，检查唯一键约束与 SQLite 事务回滚 |
+| 同时处理多份文件 | 多个工作单元并发写入同一共享字典或输出文件 | 每个任务只返回独立的局部结果，由主控流程最后统一归并 |
+| 统计耗时或设置超时 | 用 `time.time()` 计算耗时，系统 NTP 校时后出现负值或跳变 | 耗时统计用 `time.perf_counter_ns()`，超时与 TTL 用 `time.monotonic_ns()` |
+| 提升吞吐量引入并发 | 把阻塞 I/O 直接放进协程，或对纯 CPU 计算盲目开多线程 | 先保留一份可对照结果的顺序实现，再按 I/O 密集 / CPU 密集选型并实测耗时与内存 |
 
-1. **永远显式声明 `encoding="utf-8"`**：尽管现代 Python（PEP 686，Python 3.15 默认 UTF-8 模式）正在消除历史遗留编码差异，但在現行跨平台环境（尤其是旧版 Windows 默认 GBK / `cp936`）中，不写 `encoding="utf-8"` 的 `open()` 与 `Path.read_text()` 仍是乱码头号根源。
-2. **用 `pathlib.Path` 代替硬编码斜杠 `"/"` 或 `"\\"`**：让路径对象自动处理盘符、分隔符与规范化。
-3. **理解换行符自动转换**：文本模式下写出 `"\n"` 在 Windows 上默认会被转换为 `"\r\n"`；读写二进制文件或使用 `csv` 模块时必须注意模式与 `newline=""` 设置。
-4. **多进程入口必须置于 `if __name__ == "__main__":` 保护之下**：在 `spawn` 启动模式（Windows、macOS 默认，且自 Python 3.14 起成为 Linux 默认安全模式）下，子进程会重新导入主脚本模块；缺少入口守卫会导致无限递归创建子进程直至崩溃。
+处理本地数据时，建议先写一个清晰的顺序执行版本作为基线。后续无论引入多线程、多进程还是 `asyncio`，都可以拿基线版本核对输出是否正确，再比较真实耗时与内存占用。如果数据量只有几兆或单份小文件，引入并发带来的调度和序列化开销往往大于收益。
 
----
+## 习题
 
-## 本章阅读路线
+??? question "习题 1：验证用户态写缓冲与显式 `flush()` 的可见性"
 
-本章共包含 12 篇实战专题，按**“内存数据处理 → 本地系统与存储 → 并发调度 → 网络协议与数据库”**循序推进：
+    在一个临时目录中用 `open(path, "w", encoding="utf-8")` 打开文件并写入短字符串 `"hello buffer"`。在尚未退出 `with` 块且尚未调用 `flush()` 时，读取 `path.stat().st_size` 观察磁盘上的文件大小；随后调用 `f.flush()` 再次检查文件大小。解释两次读数不同的原因，并写出验证代码。
 
-1. **[01 文本处理与正则表达式](01-text-and-regex.md)**：Unicode 规范化、`re` 引擎原理、防灾难性回溯、命名分组与零宽环视。
-2. **[02 进阶容器与算法标准库](02-collections-and-algorithms.md)**：`deque` / `Counter` / `ChainMap`、`heapq` 优先队列、`bisect` 二分查找与 `graphlib` 拓扑排序。
-3. **[03 日期、时间与时区工程](03-datetime-and-timezone.md)**：Naive vs Aware 时间、UTC 准则、`zoneinfo` 夏令时处理与单调时钟计时。
-4. **[04 文件系统、路径与目录操作](04-filesystem-and-paths.md)**：`pathlib` 全景、`Path.walk` 目录扫描、软硬链接与临时文件原子写入模式。
-5. **[05 流式 I/O、数据序列化与归档压缩](05-io-streams-and-serialization.md)**：`io` 三层流、大文件分块流式处理、JSON/CSV/TOML、`struct` 二进制解包、`zstd` 与防穿越安全解压。
-6. **[06 哈希摘要、安全随机与编码基础](06-crypto-hashing-and-random.md)**：`hashlib` 流式摘要、HMAC 防时序攻击校验、`secrets` 安全令牌、`uuid7` 与 Base64。
-7. **[07 系统编程、子进程与 CLI 开发](07-os-processes-and-cli.md)**：标准流契约、`subprocess` 安全调用与防死锁管道、`signal` 优雅停机与 `argparse` 子命令。
-8. **[08 多线程、多进程与并发同步原语](08-threading-and-multiprocessing.md)**：锁与死锁预防、有界队列背压、`multiprocessing` IPC/共享内存与 `concurrent.futures`。
-9. **[09 异步编程与 asyncio 结构化并发](09-asyncio-and-structured-concurrency.md)**：事件循环、`TaskGroup` 结构化并发、`asyncio.timeout`、信号量限流与 `to_thread` 桥接。
-10. **[10 网络编程基础：Socket、TCP/UDP 与多路复用](10-socket-and-network-protocols.md)**：TCP 字节流本质与长度前缀分帧、UDP、`selectors` 多路复用及 `asyncio` Streams 背压。
-11. **[11 现代网络通信：TLS、HTTP 客户端与 WebSocket](11-http-tls-and-websocket.md)**：`ssl` 证书链校验、`httpx` 连接池/超时/重试、SSE 流式消费与 WebSocket 全双工。
-12. **[12 嵌入式数据库（SQLite）与本地缓存策略](12-sqlite-and-local-caching.md)**：参数化查询、ACID 事务与 WAL 并发调优、手写线程安全 TTL+LRU 缓存与防击穿设计。
+    ??? note "参考解答"
 
----
+        `"hello buffer"` 远小于默认用户态缓冲区（通常为 8192 字节），写入时数据会先留在 `TextIOWrapper` / `BufferedWriter` 的用户态内存中，此时操作系统看到的磁盘文件大小仍为 `0`。调用 `flush()` 或退出 `with` 块关闭文件后，缓冲数据才提交给内核。
 
-## 练习与实战
+        ```python
+        from pathlib import Path
+        import tempfile
 
-### 练习 1：对比用户态缓冲与显式刷新的可见性
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "demo.txt"
+            with target.open("w", encoding="utf-8") as f:
+                f.write("hello buffer")
+                size_before = target.stat().st_size
 
-在一个临时目录中用 `open(path, "w", encoding="utf-8")` 打开文件并写入一行短字符串 `"hello buffer"`，但在**尚未退出 `with` 块且尚未调用 `flush()`** 时，用另一个文件读取调用检查磁盘上该文件的字节大小（`path.stat().st_size`），观察结果；随后调用 `f.flush()` 再次检查文件大小，并用代码验证这一现象。
+                f.flush()
+                size_after = target.stat().st_size
 
-??? success "点击查看答案与解析"
+        print(f"flush 前: {size_before} B, flush 后: {size_after} B")
+        ```
 
-    由于 `"hello buffer"` 远小于默认用户态缓冲区（8192 字节），写入后数据暂存于 `TextIOWrapper` / `BufferedWriter` 的用户态内存中，此时内核视角下的文件大小仍为 `0`；调用 `flush()` 或离开 `with` 块自动关闭时，缓冲区数据才真正提交给操作系统：
+        输出：
 
-    ```python
-    from pathlib import Path
-    import tempfile
+        ```text
+        flush 前: 0 B, flush 后: 12 B
+        ```
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        target = Path(tmp_dir) / "demo.txt"
-        with target.open("w", encoding="utf-8") as f:
-            f.write("hello buffer")
-            size_before_flush = target.stat().st_size
+??? question "习题 2：对比 `time.time()`、`time.monotonic()` 与 `time.perf_counter()` 并实现计时器"
 
-            f.flush()
-            size_after_flush = target.stat().st_size
+    简述 `time.time()`、`time.monotonic()` 与 `time.perf_counter()` 三者的区别，并实现一个上下文管理器 `Timer`，用纳秒精度测量代码块的毫秒耗时（保留两位小数）。
 
-        assert size_before_flush == 0
-        assert size_after_flush == len(b"hello buffer")
-        print(f"flush 前磁盘大小: {size_before_flush} B, flush 后磁盘大小: {size_after_flush} B")
-    ```
+    ??? note "参考解答"
 
-### 练习 2：为什么测量代码耗时应使用 `perf_counter` 而非 `time.time`？
+        - `time.time()` 返回系统挂钟时间（Unix 时间戳），受 NTP 校时或手动修改系统时间影响，可能向过去回跳或向前突变，只适合记录日历时间，不适合测量耗时。
+        - `time.monotonic()` 是单调递增时钟，保证不会因系统校时而倒退，适合超时控制、任务调度和缓存过期判断。
+        - `time.perf_counter()` 同样单调，且选用平台最高分辨率计时源，专门用于测量短时间代码片段的执行耗时；其整数版本 `time.perf_counter_ns()` 可避免浮点舍入误差。
 
-请列举 `time.time()`、`time.monotonic()` 与 `time.perf_counter()` 三者的设计差异，并编写一个微基准计时上下文管理器 `Timer`，记录代码块执行的毫秒耗时（保留两位小数）。
-
-??? success "点击查看答案与解析"
-
-    - **`time.time()`（系统挂钟时间 Wall-clock）**：用于表示现实日历时间戳，但操作系统后台运行 NTP（网络时间协议）校时或管理员手动改时间时，它可能发生**向过去回跳**（导致耗时算出负数！）或向前突变。
-    - **`time.monotonic()`（单调递增时钟）**：保证绝不因系统校时而后退，非常适合实现**超时控制、任务调度器与缓存过期（TTL）判定**。
-    - **`time.perf_counter()`（高精度性能计数器）**：同样具有单调性，且选用当前硬件平台最高分辨率的计时源（纳秒级精度），专门用于测量短时间代码片段的性能开销。
-
-    ```python
-    from dataclasses import dataclass
-    import time
+        ```python
+        from dataclasses import dataclass
+        import time
 
 
-    @dataclass
-    class Timer:
-        elapsed_ms: float = 0.0
+        @dataclass
+        class Timer:
+            elapsed_ms: float = 0.0
 
-        def __enter__(self) -> "Timer":
-            self._start = time.perf_counter_ns()
-            return self
+            def __enter__(self) -> "Timer":
+                self._start = time.perf_counter_ns()
+                return self
 
-        def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-            self.elapsed_ms = round((time.perf_counter_ns() - self._start) / 1_000_000, 2)
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                self.elapsed_ms = round((time.perf_counter_ns() - self._start) / 1_000_000, 2)
 
 
-    with Timer() as t:
-        total = sum(i * i for i in range(100_000))
+        with Timer() as timer:
+            total = sum(i * i for i in range(100_000))
 
-    assert total > 0
-    assert t.elapsed_ms >= 0.0
-    print(f"计算耗时: {t.elapsed_ms:.2f} ms")
-    ```
+        print(f"total={total}, 耗时={timer.elapsed_ms:.2f} ms")
+        ```
 
-### 练习 3：识别任务类型并选择正确的并发模型
+??? question "习题 3：根据负载特征选择并发模型"
 
-判断以下四个真实业务场景分别属于哪类负载，并从“线程池（`ThreadPoolExecutor`）”、“进程池（`ProcessPoolExecutor`）”和“异步协程（`asyncio`）”中选出最合适的一种并简述理由：
+    判断以下四个场景分别适合使用 `ThreadPoolExecutor`、`ProcessPoolExecutor` 还是 `asyncio`，并简述理由：
 
-1. 同时向 2000 台远程服务器发起轻量级 HTTP 健康检查请求并汇总状态；
-2. 对本地目录中 80 张高分辨率无损 PNG 图片批量计算像素级高斯模糊并重新编码压缩；
-3. 在一个小型脚本中并发调用 10 次某第三方遗留 SDK（该 SDK 内部使用同步阻塞的 `urllib` / `socket` 且不提供 `async` 接口）；
-4. 维护一个同时承载 5000 个浏览器长连接实时推送行情消息的 WebSocket 网关。
+    1. 同时向 2000 台远程服务器发起轻量级 HTTP 健康检查并汇总状态；
+    2. 对本地目录中 80 张高分辨率无损 PNG 图片批量执行像素级高斯模糊并重新压缩；
+    3. 在小型脚本中并发调用 10 次第三方同步 SDK（内部使用阻塞 `socket` 且没有异步接口）；
+    4. 维护一个承载 5000 个浏览器长连接实时推送消息的 WebSocket 网关。
 
-??? success "点击查看答案与解析"
+    ??? note "参考解答"
 
-    1. **2000 个并发 HTTP 健康检查 -> 选 `asyncio`（配合 `httpx.AsyncClient` + `Semaphore` 限流）**：
-       属于典型的高并发网络等待型 I/O，单线程事件循环无需创建数千个操作系统线程，内存极省且切换开销最小。
-    2. **80 张大图像素级计算与重编码 -> 选 `ProcessPoolExecutor` 多进程池**：
-       属于典型的 CPU 密集型计算负载。在默认有 GIL 的解释器中，多线程无法并行执行纯计算，使用与 CPU 核心数匹配的进程池才能跑满多核吞吐。
-    3. **10 次并发调用仅提供同步阻塞接口的遗留 SDK -> 选 `ThreadPoolExecutor` 线程池（若处于异步程序中则用 `asyncio.to_thread`）**：
-       并发度不高（仅 10 个），且第三方库不支持异步非阻塞协议，直接塞进协程会卡死事件循环；用线程池包装阻塞 I/O 最简单直接，且底层等待网络期间会自动释放 GIL。
-    4. **5000 个长连接 WebSocket 实时推送网关 -> 选 `asyncio`**：
-       长连接绝大部分时间处于空闲等待状态，若采用“一连接一线程”模型仅线程栈就会消耗数十 GB 内存，而基于 I/O 多路复用的 `asyncio` 仅用极少内存即可轻松管理数千长连接。
+        1. **2000 个并发 HTTP 健康检查：选 `asyncio`**（配合 `httpx.AsyncClient` 与 `asyncio.Semaphore` 限流）。这是高并发网络 I/O 等待型任务，单线程事件循环无需创建数千个操作系统线程，内存和上下文切换成本低。
+        2. **80 张大图像素计算与重编码：选 `ProcessPoolExecutor`**。这是典型的 CPU 密集型计算；在标准带 GIL 的解释器中，多线程无法并行执行纯 Python 计算，使用与 CPU 核心数匹配的进程池才能利用多核（如底层依赖释放 GIL 的 C 扩展，也需结合实测再决定是否可用线程）。
+        3. **10 次同步阻塞 SDK 调用：选 `ThreadPoolExecutor`**（如果在异步程序中调用，可用 `asyncio.to_thread`）。并发规模小且 SDK 不支持非阻塞接口，直接放进协程会阻塞整个事件循环；交给线程池最直接，网络等待期间会自动释放 GIL。
+        4. **5000 个长连接 WebSocket 网关：选 `asyncio`**。长连接大部分时间处于空闲等待状态，如果按一连接一线程分配，仅线程栈就会占用大量内存；基于操作系统 I/O 多路复用的事件循环可以用极低内存维持数千并发连接。
+
+## 参考资料
+
+- [The Python Standard Library](https://docs.python.org/3/library/index.html)
+- [csv — CSV File Reading and Writing](https://docs.python.org/3/library/csv.html)
+- [io — Core tools for working with streams](https://docs.python.org/3/library/io.html)
+- [pathlib — Object-oriented filesystem paths](https://docs.python.org/3/library/pathlib.html)

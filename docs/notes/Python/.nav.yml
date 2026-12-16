@@ -2,8 +2,10 @@ icon: simple/python
 
 nav:
   - Python 概述: intro.md
-  - Python 语言: 01-language
+  - Python 入门: 00-getting-started
+  - Python 基础: 00-language-basics
+  - Python 进阶: 01-language
   - 通用编程: 02-general-programming
   - 项目工程: 03-engineering
-  - 解释器与性能: 04-runtime-and-performance
   - 应用方向: 05-applications
+  - 解释器与性能: 04-runtime-and-performance

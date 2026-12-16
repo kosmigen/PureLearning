@@ -1,0 +1,21 @@
+icon: lucide/book-open
+
+nav:
+  - 01-conversion.md
+  - 02-formatting.md
+  - 03-slices.md
+  - 04-containers.md
+  - 05-unpacking.md
+  - 06-comprehensions.md
+  - 07-arguments.md
+  - 08-scope.md
+  - 09-builtins.md
+  - 10-modules.md
+  - 11-packages.md
+  - 12-venv.md
+  - 13-exceptions.md
+  - 14-files.md
+  - 15-classes.md
+  - 16-inheritance.md
+  - 17-type-hints.md
+  - 18-reading-log.md

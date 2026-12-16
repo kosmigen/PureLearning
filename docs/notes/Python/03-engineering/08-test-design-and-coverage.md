@@ -1,42 +1,57 @@
-# 测试体系设计、覆盖率与性质测试
+# 测试设计、覆盖率与性质测试
 
-会写 `pytest` 语法，不等于能搭建一套值得信赖的测试体系。许多工程团队都曾陷入这样的怪圈：仓库里攒了上千条测试、代码覆盖率看板飙到了 95%，结果线上依然频繁爆出边界 Bug，CI 还动不动因为“偶尔超时”或“执行顺序变了”随机飘红，最后大家养成了“CI 红了就点一下 Re-run”的危险习惯。
+本文介绍 Python 工程中的测试分层、用例设计方法、行与分支覆盖率、变异测试直觉、基于性质的测试（Hypothesis）以及消除脆弱测试的常见做法。标准库示例基于 Python 3.12–3.14，第三方工具示例涉及 `pytest`、`coverage.py`、`pytest-cov`、`hypothesis`、`pytest-randomly` 与 `pytest-xdist`。
 
-真正成熟的测试工程必须在**质量信心（Confidence）、反馈速度（Speed）与维护成本（Maintenance Cost）**之间取得系统平衡。本节从测试分层架构、系统化用例设计、覆盖率与变异测试的真相、基于性质的自动化探索（`Hypothesis`），一直讲到如何根除偶发脆弱测试（Flaky Tests）。
+## 测试的判别力
 
-```mermaid
-flowchart LR
-    Static["0. 静态检查底座\nRuff + mypy / Pyright\n(毫秒级，拦截类型与语法错误)"] --> Unit["1. 单元测试 Unit\n纯领域逻辑 / 状态机 / 性质测试\n(毫秒级，占主体)"]
-    Unit --> Integration["2. 集成测试 Integration\n真实 SQLite / 文件系统 / HTTP 路由\n(百毫秒级，验证模块协同)"]
-    Integration --> Contract["3. 契约测试 Contract\nJSON Schema / Pydantic / API 边界\n(防止破坏下游调用方)"]
-    Contract --> E2E["4. 端到端测试 E2E\n核心业务主链路冒烟\n(秒级，精简克制)"]
+测试的价值在于区分正确实现与看似合理的错误实现。判断一条测试是否有效，最直接的检验方式是故意改错被测代码中的一个条件，观察测试是否能稳定失败。
+
+```python
+def meets_threshold(n: int) -> bool:
+    return n >= 20
+
+
+def meets_threshold_buggy(n: int) -> bool:
+    return n > 20
+
+
+for inputs in ([0, 19, 21, 100], [19, 20, 21]):
+    detected = [n for n in inputs if meets_threshold(n) != meets_threshold_buggy(n)]
+    print(inputs, "->", detected)
 ```
 
----
+输出：
 
-## 测试分层策略：测试金字塔 vs 测试奖杯
+```text
+[0, 19, 21, 100] -> []
+[19, 20, 21] -> [20]
+```
 
-### 两种经典模型的理念演进
+第一组输入虽然同时覆盖了达标与未达标的情况，却漏掉了唯一能区分 `>=` 与 `>` 的临界值 `20`。第二组输入只用了三个值，就准确暴露了差异。编写测试时，期望值应来自需求规格或独立计算，避免把被测函数的公式照抄进断言。
 
-关于不同层次的测试应该投入多少比例，软件工程界有两种广为流传的指导模型：
+## 测试分层策略
 
-- **测试金字塔（Test Pyramid，Mike Cohn）**：强调底座宽、顶部尖——大量极速且廉价的**单元测试**构成基座，中层是适量的**集成测试**，塔尖只保留极少数**端到端（E2E）测试**。这一模型特别适合算法密集、业务规则复杂、核心域可与外部 I/O 清晰解耦的 Python 后端服务与数据引擎。
-- **测试奖杯（Testing Trophy，Kent C. Dodds）**：在现代全栈与微服务语境下提出修正——最底层是几乎零成本的**静态分析（Lint + Type Check）**，主体最宽的部分则是**中等粒度的集成测试**（例如直接请求真实 ASGI 路由 + 真实 SQLite/测试库，而不是把内部协作全 Mock 掉），辅以覆盖复杂算法的单元测试和极少数 E2E 测试。
+不同层次的测试在执行速度、故障定位能力和环境逼真度上各有取舍。工程实践中常见两种比例模型：
 
-两者的共识其实高度一致：**越靠近底层，执行越快、定位越准、越不容易脆断；越靠近顶层，越贴近真实用户环境，但越慢、越难排错。**在 Python 工程中，把静态类型检查（见 [06 静态类型检查工程实践](06-static-type-checking.md)）作为零成本底座，再用**“高密度单元测试 + 关键边界真实集成测试 + 契约测试 + 精简 E2E”**的组合，通常是性价比最高的实践。
+- **测试金字塔（Test Pyramid，Mike Cohn）**：以大量快速、无外部 I/O 的单元测试为底座，中层安排适量集成测试，顶层保留少量端到端（E2E）测试。适合业务规则密集、核心计算与存储或网络清晰解耦的服务与基础库。
+- **测试奖杯（Testing Trophy，Kent C. Dodds）**：将静态检查（Lint 与类型检查）作为低成本底层，主体侧重中等粒度的集成测试（例如直接调用真实路由与测试数据库，避免把内部协作全部替换成 Mock），再辅以覆盖复杂算法的单元测试与少量 E2E 测试。
 
-### 四类运行时测试的职责边界与投入比例
+两种模型的共同原则很明确：越靠近底层，执行越快、定位越直接、受环境波动的影响越小；越靠近顶层，越贴近真实运行链路，但耗时更长、排查成本也更高。
 
-| 测试层级 | 核心职责与验证目标 | 外部依赖策略 | 单条典型耗时 | 建议投入比例 |
-| :--- | :--- | :--- | :--- | :--- |
-| **单元测试（Unit）** | 验证纯业务规则、边界计算、状态机转换、数据清洗与解析逻辑 | **零外部 I/O**（不碰磁盘、网络、真实数据库、系统时钟；必要时注入轻量 Fake） | `< 5 ms` | **60% – 70%** |
-| **集成测试（Integration）** | 验证模块与真实基础设施的协同：真实 SQLite / PostgreSQL 事务、HTTP 路由与中间件、真实文件读写与子进程 | 使用真实本地引擎（如 `sqlite3`、`tmp_path`、FastAPI/Starlette `TestClient`） | `10 ms – 500 ms` | **20% – 25%** |
-| **契约测试（Contract）** | 锁定跨服务/跨团队边界的序列化格式：JSON Schema、Pydantic 模型向后兼容性、消息队列事件字段、OpenAPI 规范 | 校验真实序列化样本（Golden Fixtures / Schema Validator），不启远端服务 | `< 20 ms` | **5% – 10%** |
-| **端到端测试（E2E）** | 模拟真实用户走完核心高价值旅程（如注册 → 下单 → 支付回调 → 生成发票） | 接近生产的完整部署栈 | `1 s – 30 s` | **约 5%**（严格克制） |
+在 Python 项目中，通常先用[静态类型检查](06-static-type-checking.md)拦截接口和类型错误，再按职责组合以下四类测试（具体框架与 Mock 用法见[pytest 与测试隔离](07-pytest-and-mocking.md)）：
 
-### 实践示范：清晰拆分单元测试与 SQLite 集成测试
+| 层次 | 主要发现的问题 | 典型验证方式 |
+| :--- | :--- | :--- |
+| 单元测试 | 规则公式、状态流转、边界条件写错 | 对纯函数或领域对象传入临界值并验证输出 |
+| 集成测试 | 模块协作、SQL 语句、表约束、文件格式不匹配 | 使用内存或临时数据库写入后查询并验证约束 |
+| 契约测试 | 服务调用双方对字段名、类型或错误码理解不一致 | 用约定格式的请求与响应样本校验序列化兼容性 |
+| 端到端测试 | 完整用户链路在真实装配后无法跑通 | 从入口提交数据到最终查询结果全流程验证 |
 
-下面展示如何把“纯领域折扣计算”（适合毫秒级单测）与“SQLite 订单落库查询”（适合真实集成测试）分层解耦，而不是混在一坨里：
+分配测试投入应结合错误代价、可重复性与定位成本。数据导入服务需要较高比例的文件和数据库集成测试，而纯计算库的大多数场景放在单元测试即可。
+
+### 拆分纯领域逻辑与持久化集成测试
+
+把计算逻辑与数据库操作分离后，规则变更可以由毫秒级单元测试和性质测试密集验证，持久化层则通过真实数据库验证 SQL 语法、主键与 `CHECK` 约束：
 
 ```python
 from dataclasses import dataclass
@@ -50,15 +65,13 @@ class LineItem:
     quantity: int
 
 
-# 1. 纯领域逻辑：零 I/O，极其适合高密度单元测试与性质测试
 def calculate_order_total(items: list[LineItem], *, coupon_rate: float = 0.0) -> int:
     if not (0.0 <= coupon_rate <= 0.5):
-        raise ValueError(f"优惠折扣必须在 [0.0, 0.5] 范围内，收到: {coupon_rate}")
+        raise ValueError(f"折扣率必须在 [0.0, 0.5] 范围内，收到: {coupon_rate}")
     subtotal = sum(item.unit_price_cents * item.quantity for item in items)
     return round(subtotal * (1.0 - coupon_rate))
 
 
-# 2. 基础设施持久化层：通过真实 SQLite 集成测试验证 SQL 语法、唯一约束与行映射
 def save_and_fetch_total(conn: sqlite3.Connection, order_id: str, total_cents: int) -> int:
     conn.execute(
         "INSERT INTO orders (order_id, total_cents) VALUES (?, ?)",
@@ -68,70 +81,74 @@ def save_and_fetch_total(conn: sqlite3.Connection, order_id: str, total_cents: i
         "SELECT total_cents FROM orders WHERE order_id = ?",
         (order_id,),
     ).fetchone()
-    assert row is not None
+    if row is None:
+        raise LookupError(f"未找到订单: {order_id}")
     return int(row[0])
 
 
-# --- 单元测试：纯内存计算 ---
-assert calculate_order_total([LineItem("BOOK", 4000, 2)], coupon_rate=0.25) == 6000
+# 单元测试：纯内存计算，无外部依赖
+def test_calculate_order_total_with_coupon() -> None:
+    items = [LineItem("BOOK", 4000, 2)]
+    assert calculate_order_total(items, coupon_rate=0.25) == 6000
 
-# --- 集成测试：验证真实 SQLite 表约束与 SQL 执行 ---
-with sqlite3.connect(":memory:") as conn:
-    conn.execute(
-        "CREATE TABLE orders (order_id TEXT PRIMARY KEY, total_cents INTEGER NOT NULL CHECK(total_cents >= 0))"
-    )
-    assert save_and_fetch_total(conn, "ORD-100", 6000) == 6000
+
+# 集成测试：验证真实 SQLite 建表约束与 SQL 读写
+def test_save_and_fetch_total_sqlite() -> None:
+    with sqlite3.connect(":memory:") as conn:
+        conn.execute(
+            "CREATE TABLE orders ("
+            "order_id TEXT PRIMARY KEY, "
+            "total_cents INTEGER NOT NULL CHECK(total_cents >= 0))"
+        )
+        assert save_and_fetch_total(conn, "ORD-100", 6000) == 6000
 ```
 
----
+## 用例设计方法
 
-## 系统化用例设计方法论
+### AAA 与 Given-When-Then 结构
 
-凭直觉随手写两个“正常路径（Happy Path）”用例，往往只能测出开发者自己本来就想到的情况，而真正的生产事故几乎全部藏在边界与组合分支里。工程化的用例设计依赖三套久经考验的方法论。
+清晰的测试通常采用三段式结构，让读者快速看清前置条件、被测调用和预期结果：
 
-### AAA / Given-When-Then 结构化编写规范
-
-每一条高质量测试都应该呈现清晰的三段式视觉结构，让任何阅读者 3 秒内看懂“前置条件 → 被测动作 → 期望结果”：
-
-- **Arrange（Given / 准备）**：构造输入数据、初始化对象与隔离环境；
-- **Act（When / 执行）**：**仅调用一次**被测行为（通常只有 1～2 行）；
-- **Assert（Then / 断言）**：验证唯一聚焦的行为结果或状态变化。
+- **Arrange（Given / 准备）**：构造输入数据、依赖对象和隔离环境。
+- **Act（When / 执行）**：调用一次被测接口，通常只有 1–2 行。
+- **Assert（Then / 断言）**：验证本次调用聚焦的结果或状态变化。
 
 ```python
-def test_apply_promo_code_reduces_total_for_eligible_cart() -> None:
-    # Arrange (Given): 构造满足满减门槛的购物车
+def test_apply_promo_code_reduces_total() -> None:
+    # Arrange
     items = [LineItem("KEYBOARD", 10000, 1), LineItem("MOUSE", 5000, 2)]
 
-    # Act (When): 应用 20% 优惠券
+    # Act
     final_total = calculate_order_total(items, coupon_rate=0.2)
 
-    # Assert (Then): 实付金额准确折算且不改变原始条目
+    # Assert
     assert final_total == 16000
     assert len(items) == 2
 ```
 
-!!! tip "两条提高测试可读性的铁律"
-    1. **一个测试聚焦一个逻辑行为**：不要把“创建 → 修改 → 取消 → 重复取消报错 → 审计日志”塞进同一个长达 80 行的 `test_order_lifecycle()` 中——一旦前面失败，后面全被屏蔽。
-    2. **测试体中严禁出现复杂控制流**：如果测试里写出了 `if / else` 或嵌套 `for` 循环，说明测试本身就需要被测试了；请改用 `@pytest.mark.parametrize` 展开为扁平的独立用例。
+编写测试体时有两条实用的约束：
 
-### 等价类划分与边界值分析（Equivalence Partitioning & BVA）
+1. 一条测试只聚焦一个行为。如果把创建、修改、取消和重复取消报错塞进同一个长函数，前面失败后，后面的验证全部不会执行。
+2. 测试体内尽量不写 `if / else` 或嵌套 `for` 循环。条件分支会让测试逻辑本身变得难以判断对错，多组输入应使用 `@pytest.mark.parametrize` 展开为独立用例。
 
-不可能穷举所有输入，但我们可以把输入域切分为**行为等价的分区**（例如合法区间、下溢非法区间、上溢非法区间），再在每个分区的**精确边界及紧邻点**（`min - 1`、`min`、`min + 1`、`max - 1`、`max`、`max + 1`）重点布防——因为绝大多数 `off-by-one`（差一错误）都发生在 `<` 错写成 `<=` 的临界点上。
+### 等价类划分与边界值分析
 
-Python 工程中最容易藏匿 Bug 的高频边界清单：
+输入空间无法穷举，通常先把输入划分为行为相同的**等价类**（例如合法区间、下溢非法区间、上溢非法区间），再重点验证每个分区的边界与紧邻点（`min - 1`、`min`、`min + 1`、`max - 1`、`max`、`max + 1`）。大多数差一错误（off-by-one）都发生在 `<` 与 `<=` 混淆或半开区间端点算错的位置。
 
-| 输入维度 | 必测边界值与极端样本 | 常见故障类型 |
+Python 工程中常见的高频边界输入如下：
+
+| 输入维度 | 建议覆盖的边界与极端样本 | 常见问题 |
 | :--- | :--- | :--- |
-| **数值与区间** | `0`、`-1`、`1`、闭区间端点 `[a, b]` 与半开区间 `[a, b)` 紧邻点、`float("nan")`、`float("inf")` | 除零、`>`/`>=` 写反、切片漏掉最后一个元素 |
-| **集合与分页** | 空输入 `""`/`[]`/`{}`、单元素 `[x]`、恰好整除（如 `total=20, page_size=10`）、超出总页数 | `IndexError`、多算一页空白页、`max([])` 报错 |
-| **日期与时间** | 闰年 `2024-02-29`、世纪平年 `1900-02-28`、世纪闰年 `2000-02-29`、跨年 `12-31 -> 01-01`、夏令时跳变 | 简单 `+ 365` 天错位、无时区 naive datetime 混算 |
-| **文本与 Unicode** | 纯空白 `"   \t\n"`、零宽字符、非断行空格 `\u00a0`、组合字符/Emoji（`"👨‍👩‍👧‍👦"`）、德语 `"ß".casefold()`、非法 UTF-8 字节与 NUL 字节 `"\x00"` | 按字节截断乱码、大小写比较漏判、正则回溯超时 |
+| 数值与区间 | `0`、`-1`、`1`、闭区间 `[a, b]` 与半开区间 `[a, b)` 紧邻点、`float("nan")`、`float("inf")` | 除零、`>` 与 `>=` 写反、切片漏掉末尾元素 |
+| 集合与分页 | 空容器 `""` / `[]` / `{}`、单元素 `[x]`、恰好整除（如 `total=20, page_size=10`）、超出总页数 | `IndexError`、多算一页空白页、`max([])` 抛异常 |
+| 日期与时间 | 闰年 `2024-02-29`、世纪平年 `1900-02-28`、世纪闰年 `2000-02-29`、跨年、夏令时跳变 | 简单 `+ 365` 天错位、naive 与 aware `datetime` 混算 |
+| 文本与 Unicode | 纯空白 `"   \t\n"`、非断行空格 `\u00a0`、零宽字符、组合 Emoji、`"ß".casefold()`、NUL 字节 `"\x00"` | 按字节截断乱码、大小写折叠漏判、正则回溯超时 |
 
-下面的分页计算函数直观体现了边界值分析如何一次拦截多类隐蔽缺陷：
+下面的分页函数演示了如何用一组紧凑的边界输入覆盖 0 条记录、单条记录、恰好整除、尾页不足与页码越界：
 
 ```python
 def paginate(total_items: int, page: int, page_size: int) -> tuple[int, int, int]:
-    """返回 (total_pages, start_offset, end_offset) 的半开切片区间 [start, end)。"""
+    """返回 (total_pages, start_offset, end_offset)，切片使用半开区间 [start, end)。"""
     if total_items < 0:
         raise ValueError("total_items 不能为负数")
     if page < 1 or page_size < 1:
@@ -143,47 +160,61 @@ def paginate(total_items: int, page: int, page_size: int) -> tuple[int, int, int
     return total_pages, start, end
 
 
-# 边界值矩阵：0 条数据、单元素、恰好整除、尾页不足、页码越界
-assert paginate(total_items=0, page=1, page_size=10) == (0, 0, 0)
-assert paginate(total_items=1, page=1, page_size=10) == (1, 0, 1)
-assert paginate(total_items=20, page=2, page_size=10) == (2, 10, 20)   # 恰好整除！
-assert paginate(total_items=21, page=3, page_size=10) == (3, 20, 21)   # 尾页仅 1 条
-assert paginate(total_items=20, page=5, page_size=10) == (2, 20, 20)   # 超出页码返回空区间
+cases = [
+    (0, 1, 10),   # 空数据集
+    (1, 1, 10),   # 单条记录
+    (20, 2, 10),  # 恰好整除
+    (21, 3, 10),  # 尾页仅 1 条
+    (20, 5, 10),  # 页码超出总页数，返回空切片区间
+]
+for args in cases:
+    print(f"paginate{args} -> {paginate(*args)}")
 ```
 
-### 决策表（Decision Table）与状态转换测试（State Transition）
+输出：
 
-#### 1. 决策表：系统化覆盖多条件组合
+```text
+paginate(0, 1, 10) -> (0, 0, 0)
+paginate(1, 1, 10) -> (1, 0, 1)
+paginate(20, 2, 10) -> (2, 10, 20)
+paginate(21, 3, 10) -> (3, 20, 21)
+paginate(20, 5, 10) -> (2, 20, 20)
+```
 
-当业务规则同时依赖 3～4 个布尔条件时（例如电商退货政策），靠脑子想很容易漏掉某些组合分支。先列出**决策表**，把所有规则折叠成互斥且完备的用例行，再一对一翻译成 `@pytest.mark.parametrize` 参数表：
+如果多个校验条件可能同时被违反（例如同时传入 `total_items=-1` 和 `page=0`），还应明确约定并验证先抛出哪一个错误。
 
-| 规则编号 | 已支付 (`is_paid`) | 签收 7 天内 (`within_7d`) | 未拆封 (`unopened`) | VIP 会员 (`is_vip`) | 期望结果 |
+### 决策表测试
+
+当规则依赖多个布尔条件时，直接手写用例容易漏掉组合分支，或忽略条件优先级。先用决策表把所有组合折叠为互斥且完备的规则行，再一一对应到 `@pytest.mark.parametrize`：
+
+| 规则 | 已支付 (`is_paid`) | 签收 7 天内 (`within_7d`) | 未拆封 (`unopened`) | VIP (`is_vip`) | 期望结果 |
 | :---: | :---: | :---: | :---: | :---: | :--- |
 | R1 | 否 | 任意 | 任意 | 任意 | 拒绝：未支付订单不可退货 |
 | R2 | 是 | 否 | 任意 | 否 | 拒绝：超过 7 天退货期 |
-| R3 | 是 | 否 | 任意 | 是 | 批准：VIP 享 15 天延保人工审核通道 |
-| R4 | 是 | 是 | 是 | 任意 | 批准：极速自动退款 |
+| R3 | 是 | 否 | 任意 | 是 | 批准：VIP 延保人工审核通道 |
+| R4 | 是 | 是 | 是 | 任意 | 批准：自动退款 |
 | R5 | 是 | 是 | 否 | 是 | 批准：VIP 拆封折旧退款 |
 | R6 | 是 | 是 | 否 | 否 | 拒绝：已拆封商品不支持无理由退货 |
 
-#### 2. 状态转换测试：覆盖合法流转与非法跃迁
+### 状态转换测试
 
-订单、任务调度、支付流水、审批工作流本质上都是**有限状态机（FSM）**。测试状态机时不能只测主干正常路径（`PENDING → PAID → SHIPPED → DELIVERED`），更必须显式断言**非法跃迁会拒绝并抛出明确异常**（例如已发货订单不允许直接取消、已取消订单不允许再次支付）：
+订单、任务调度、支付流水和审批流程都可以建模为有限状态机（FSM）。测试状态机时，除了覆盖正常流转路径，还必须覆盖非法的跨状态跃迁，确认它们会被拒绝并抛出明确异常（例如已发货订单不能直接取消、已取消订单不能再次支付）。
 
 ```mermaid
 stateDiagram-v2
     [*] --> PENDING
-    PENDING --> PAID: pay()
-    PENDING --> CANCELLED: cancel()
-    PAID --> SHIPPED: ship()
-    PAID --> CANCELLED: cancel()
-    SHIPPED --> DELIVERED: deliver()
+    PENDING --> PAID: pay
+    PENDING --> CANCELLED: cancel
+    PAID --> SHIPPED: ship
+    PAID --> CANCELLED: cancel
+    SHIPPED --> DELIVERED: deliver
     DELIVERED --> [*]
     CANCELLED --> [*]
 ```
 
 ```python
 from enum import StrEnum
+import pytest
 
 
 class OrderStatus(StrEnum):
@@ -213,134 +244,134 @@ def transition(current: OrderStatus, target: OrderStatus) -> OrderStatus:
     return target
 
 
-# 1. 验证所有合法流转
-assert transition(OrderStatus.PENDING, OrderStatus.PAID) is OrderStatus.PAID
-assert transition(OrderStatus.PAID, OrderStatus.SHIPPED) is OrderStatus.SHIPPED
-assert transition(OrderStatus.SHIPPED, OrderStatus.DELIVERED) is OrderStatus.DELIVERED
+@pytest.mark.parametrize(
+    ("src", "dst"),
+    [
+        (OrderStatus.PENDING, OrderStatus.PAID),
+        (OrderStatus.PAID, OrderStatus.SHIPPED),
+        (OrderStatus.SHIPPED, OrderStatus.DELIVERED),
+    ],
+)
+def test_valid_transitions(src: OrderStatus, dst: OrderStatus) -> None:
+    assert transition(src, dst) is dst
 
-# 2. 验证高危非法跃迁必须被强拦截（例如已发货或已取消不可回滚/再支付）
-for illegal_src, illegal_dst in [
-    (OrderStatus.SHIPPED, OrderStatus.CANCELLED),
-    (OrderStatus.CANCELLED, OrderStatus.PAID),
-    (OrderStatus.DELIVERED, OrderStatus.CANCELLED),
-    (OrderStatus.PENDING, OrderStatus.SHIPPED),  # 跳过支付直接发货！
-]:
-    try:
-        transition(illegal_src, illegal_dst)
-    except InvalidStateTransitionError:
-        pass
-    else:
-        raise AssertionError(f"应当拦截非法跃迁 {illegal_src} -> {illegal_dst}")
+
+@pytest.mark.parametrize(
+    ("src", "dst"),
+    [
+        (OrderStatus.SHIPPED, OrderStatus.CANCELLED),
+        (OrderStatus.CANCELLED, OrderStatus.PAID),
+        (OrderStatus.DELIVERED, OrderStatus.CANCELLED),
+        (OrderStatus.PENDING, OrderStatus.SHIPPED),  # 跳过支付直接发货
+    ],
+)
+def test_invalid_transitions_rejected(src: OrderStatus, dst: OrderStatus) -> None:
+    with pytest.raises(InvalidStateTransitionError):
+        transition(src, dst)
 ```
 
----
+## 覆盖率与断言质量
 
-## 代码覆盖率与“100% 覆盖率幻觉”
-
-在 Python 生态中，度量测试覆盖率的标准工具是 **`coverage.py`**，搭配 **`pytest-cov`** 插件在运行测试时顺带采集：
+Python 生态中统计测试覆盖率的标准工具是 `coverage.py`，配合 `pytest-cov` 在运行测试时采集数据：
 
 ```sh
 pytest --cov --cov-branch --cov-report=term-missing
 ```
 
-但覆盖率是最容易被误用的工程指标之一。牢记 Dijkstra 的名言精神：**低覆盖率一定意味着存在大片测试盲区；但高覆盖率（甚至 100% 行覆盖率）绝不等于代码没有 Bug！**
+从 Python 3.12 起，`coverage.py` 可以借助 PEP 669 的 `sys.monitoring` 接口降低行覆盖采集开销；在 Python 3.14 中，`sys.monitoring` 进一步提供了 `BRANCH_LEFT` 与 `BRANCH_RIGHT` 事件，使分支覆盖也能够通过低开销监测机制完成，而不再像早期版本那样回退到传统的全局跟踪钩子。
 
-### 行覆盖率（Line Coverage）vs 分支覆盖率（Branch Coverage）
+覆盖率指标需要辩证看待：低覆盖率说明存在明确的测试盲区，但高覆盖率甚至 100% 覆盖率并不等价于代码正确。
 
-默认只看**行覆盖率（Statement / Line Coverage）**存在一个极具欺骗性的盲点：**没有 `else` 的单分支 `if` 语句**。只要某条测试让 `if` 条件为 `True` 走过一遍，`if` 内部与外部的所有代码行就全部被标记为“已覆盖（100%）”，而 `if` 条件为 `False` 的隐式跳转路径却**一次都没有测过**！
+### 行覆盖率与分支覆盖率
 
-看下面这个真实生产中极其常见的潜伏 Bug 反例：
+仅统计**行覆盖率（Statement / Line Coverage）**会漏掉没有 `else` 的单分支 `if` 语句。只要某条测试让条件为 `True` 执行过一次，函数内每一行都会被计为已执行，而条件为 `False` 的隐式跳转路径却一次也没有运行。
 
 ```python
 def format_discount_badge(price_cents: int, *, is_vip: bool) -> str:
-    # 隐患：只在 is_vip=True 分支里给 label 赋值，漏写了 else 初始化！
+    # 缺陷：仅在 is_vip=True 分支给 label 赋值，漏掉 else 初始化
     if is_vip:
         label = "VIP-20%"
         price_cents = round(price_cents * 0.8)
-    # 如果仅靠一条 is_vip=True 的测试，上面第 3、4、5 行以及下面 return 行全都会执行，
-    # 行覆盖率统计高达 100%！但一旦线上遇到普通用户 (is_vip=False)，立即 UnboundLocalError 崩溃！
     return f"[{label}] {price_cents / 100:.2f}"
 
 
-# 仅测了 is_vip=True：执行了函数里的每一行代码（100% 行覆盖率！）
-assert format_discount_badge(10000, is_vip=True) == "[VIP-20%] 80.00"
+print("VIP:", format_discount_badge(10000, is_vip=True))
 
-# 启用 branch = true 后，coverage.py 会明确报告 Partial Branch（3->exit/return 假分支从未走过）！
-# 真实调用 is_vip=False 立刻暴露隐藏炸弹：
 try:
     format_discount_badge(10000, is_vip=False)
-except UnboundLocalError:
-    pass
-else:
-    raise AssertionError("预期暴露未初始化变量 Bug")
+except UnboundLocalError as exc:
+    print("普通用户报错:", type(exc).__name__, exc)
 ```
 
-因此，**工程中启用覆盖率检查时，必须始终开启 `branch = true`（分支覆盖率）**，它能精准标出 `3->6` 这种“只走过 True 没走过 False”的半覆盖分支（Partial Branch）以及短路布尔表达式 `a and b` 中从未触发的跳转路径。
+输出：
 
-### 变异测试（Mutation Testing）直觉：覆盖率 ≠ 断言质量
+```text
+VIP: [VIP-20%] 80.00
+普通用户报错: UnboundLocalError cannot access local variable 'label' where it is not associated with a value
+```
 
-即使行覆盖率和分支覆盖率双双达到 100%，依然可能存在巨大的“假安全感”——**因为覆盖率只衡量“代码有没有被执行过”，完全不衡量“测试断言有没有真正验证结果”！**
+如果测试套件里只有 `is_vip=True` 这一条用例，行覆盖率会显示 100%，却会在普通用户路径触发 `UnboundLocalError`。开启 `branch = true` 后，`coverage.py` 会将这种只走过真分支、未走过假分支的路径标为半覆盖分支（Partial Branch，例如 `3->6`），同样也能暴露 `a and b` 短路表达式中从未触发的分支。
 
-试想一个极端情况：测试里只调用了函数 `result = is_adult(20)`，甚至只写了一句敷衍的 `assert isinstance(result, bool)`——代码 100% 跑完了，但就算函数内部把 `>=` 改错成 `>`，测试依然全绿！
+### 变异测试直觉：覆盖率不等于断言质量
 
-检验测试套件**真实抓虫能力**的黄金思维模型叫做 **变异测试（Mutation Testing，Python 工具如 `mutmut`）**：
+即便行覆盖率和分支覆盖率同时达到 100%，测试依然可能缺少有效断言。因为覆盖率只衡量代码是否执行过，不衡量结果是否被正确检验。
 
-> **变异测试检验法则**：假设故意往源代码里注入一个微小故障（称为一个 **Mutant 变异体**，例如把 `age >= 18` 悄悄改成 `age > 18`，或把 `and` 改成 `or`、把 `+` 改成 `-`），然后重跑测试套件：
->
-> - 如果**至少有一条测试稳定失败**，说明这个变异体被**杀死（Killed）**——测试断言有效；
-> - 如果**全部测试依然通过**，说明这个变异体**存活（Survived）**——测试存在致命断言漏洞或缺少边界用例！
+**变异测试（Mutation Testing）**是评估测试判别力的常用方法（Python 工具如 `mutmut`）：人为或自动向源码注入一个微小改动（称为变异体，Mutant，例如将 `>=` 改为 `>`、`and` 改为 `or`、`+` 改为 `-`），再重新运行测试：
 
-下面用一段纯 Python 脚本演示“100% 分支覆盖却让 `>=` → `>` 变异体存活”与“补充精确边界断言杀死变异体”的鲜明对比：
+- 至少有一条测试失败：变异体被**杀死（Killed）**，说明测试断言对这类错误敏感。
+- 全部测试仍然通过：变异体**存活（Survived）**，说明存在边界遗漏或断言过弱。
 
 ```python
 from collections.abc import Callable
 
 
-def is_eligible_original(age: int) -> bool:
+def is_eligible(age: int) -> bool:
     return age >= 18
 
 
 def is_eligible_mutant(age: int) -> bool:
-    # 模拟变异体：故意将边界 >= 改为 >
+    # 变异体：将 >= 改为 >
     return age > 18
 
 
-def weak_tests(fn: Callable[[int], bool]) -> None:
-    # True 分支和 False 分支都测到了（100% 行覆盖 + 100% 分支覆盖！）
+def weak_suite(fn: Callable[[int], bool]) -> None:
+    # 覆盖了 True/False 两个分支，但缺少临界值 18
     assert fn(25) is True
     assert fn(10) is False
 
 
-def strong_tests(fn: Callable[[int], bool]) -> None:
-    # 补充精确边界值 17 / 18
+def strong_suite(fn: Callable[[int], bool]) -> None:
     assert fn(17) is False
     assert fn(18) is True
     assert fn(25) is True
 
 
-# 弱测试在原版和变异体上都能通过 -> 变异体存活（测试存在边界盲区！）
-weak_tests(is_eligible_original)
-weak_tests(is_eligible_mutant)
-
-# 强测试在原版通过，但在变异体上立刻失败 -> 成功杀死变异体！
-strong_tests(is_eligible_original)
-try:
-    strong_tests(is_eligible_mutant)
-except AssertionError:
-    pass
-else:
-    raise AssertionError("强测试应当杀死 >= 改为 > 的变异体")
+for name, suite in (("weak_suite", weak_suite), ("strong_suite", strong_suite)):
+    suite(is_eligible)
+    try:
+        suite(is_eligible_mutant)
+        status = "变异体存活（未发现错误）"
+    except AssertionError:
+        status = "变异体被杀死"
+    print(f"{name}: {status}")
 ```
 
-### 生产级 `pyproject.toml` 覆盖率配置模板
+输出：
 
-盲目追求 100% 覆盖率往往会适得其反（为了凑数字而给无关紧要的 `if TYPE_CHECKING:` 或防御性日志写垃圾测试）。更务实的工程做法是：**开启分支覆盖 + 合理排除不可执行/静态类型专用分支 + 设定 80%–90% 的 CI 硬门禁底线（`fail_under`）**：
+```text
+weak_suite: 变异体存活（未发现错误）
+strong_suite: 变异体被杀死
+```
+
+### `pyproject.toml` 覆盖率配置
+
+盲目要求 100% 覆盖率容易诱发凑数字的低价值测试。更务实的做法是开启分支覆盖、排除仅用于静态类型检查或不可达哨兵的分支，并为项目设定合理的 CI 下限（如 80%–90%）：
 
 ```toml
 [tool.coverage.run]
 source = ["src"]
 branch = true
-# 并行执行 pytest -n auto 时避免多个 worker 写坏同一个 .coverage 文件
+# 配合 pytest -n auto 并行执行时，防止多个工作进程互相覆盖 .coverage 数据文件
 parallel = true
 omit = [
     "*/__main__.py",
@@ -348,11 +379,9 @@ omit = [
 ]
 
 [tool.coverage.report]
-# 在终端精准列出未覆盖的行号与半覆盖分支（如 42->48）
 show_missing = true
 skip_covered = true
 precision = 1
-# 设定合理底线，防止新提交拉低整体水位；核心金融/基础库模块可提高到 90
 fail_under = 85.0
 exclude_also = [
     "pragma: no cover",
@@ -365,37 +394,33 @@ exclude_also = [
 ]
 ```
 
-!!! warning "谨慎使用 `# pragma: no cover`"
-    `# pragma: no cover` 只应用于真正无法或无意义在单测中触发的防御性分支（如操作系统专属降级路径、不可达的类型收窄哨兵）。严禁为了绕过 CI 的 `fail_under` 门禁而在核心业务逻辑上贴 `# pragma: no cover`——Code Review 应对此零容忍。
+> `# pragma: no cover` 应仅用于无法在单测中合理触发的分支（例如特定平台降级路径或类型收窄哨兵），不要用来在核心业务逻辑上绕过 CI 的 `fail_under` 门禁。
 
----
+## 基于性质的测试（Property-Based Testing）
 
-## 基于性质的测试（Property-Based Testing，`Hypothesis` 实战）
+基于示例的测试（Example-Based Testing）依赖开发者手工挑选输入样本，容易忽略空字符串、控制字符 `"\x00"`、超长重复序列或复杂 Unicode 组合。
 
-传统的**基于示例的测试（Example-Based Testing）**需要工程师自己构造输入与预期输出（例如测 `encode("aaabbc") == "3a2b1c"`）。人类思维天然带有盲区——你很难主动想到给字符串塞进空串、空字符 `"\x00"`、长达 2000 字符的重复数字、或者混合了 Emoji 的输入。
+**基于性质的测试（Property-Based Testing，PBT）**则先声明函数在合法输入域内应当满足的通用不变量（Property / Invariant），再由测试框架自动生成大量边界与随机输入来尝试推翻这些性质。Python 生态中最成熟的 PBT 库是 **`Hypothesis`**（需安装 `hypothesis`）。
 
-**基于性质的测试（Property-Based Testing，PBT）**彻底反转了这一思路：你不再手写几个孤立例子，而是**用数学不变量（Invariants / Properties）声明函数在合法定义域内必须永恒成立的性质**，然后交给 Python 生态最顶尖的 PBT 框架 **`Hypothesis`** 自动生成成百上千组极具破坏力的随机与边界输入去“攻击”你的代码。
+### 五类常见不变量模式
 
-### 五大经典通用不变量模式
+初次编写性质测试时，可以从以下五种常见不变量入手：
 
-初学 PBT 时最大的障碍是“我不知道该写什么性质”。事实上，绝大多数业务与基础库代码都可以套用以下五类通用性质：
-
-| 不变量模式 | 数学表达式 | 典型适用场景 |
+| 不变量模式 | 形式表达 | 典型场景 |
 | :--- | :--- | :--- |
-| **1. 往返对称性（Round-trip）** | `decode(encode(x)) == x` | 序列化/反序列化、压缩/解压、加解密、URL/Base64 编解码、ORM 存库再读出 |
-| **2. 结构守恒律（Invariants & Conservation）** | 排序后非递减且 `Counter(out) == Counter(inp)` | 排序、分组聚合、余额转账（总金额守恒）、分片合并 |
-| **3. 幂等性（Idempotence）** | `f(f(x)) == f(x)` | 字符串规范化、路径归一化、代码格式化、去重、REST `PUT`/`DELETE` |
-| **4. 测试预言机 / 差分对比（Oracle）** | `fast_impl(x) == naive_ref(x)` | 用简单暴力算法校验高性能缓存/二分/向量化重构实现是否等价 |
-| **5. 健壮性（No-Crash / Fuzzing）** | 对任意输入绝不抛出未文档化异常 | 文本解析器、路由匹配器、配置文件读取器 |
+| 往返对称性（Round-trip） | `decode(encode(x)) == x` | 序列化/反序列化、压缩/解压、加解密、URL/Base64 编解码 |
+| 结构守恒律（Invariants） | 输出有序且 `Counter(out) == Counter(inp)` | 排序、分组聚合、账本转账总额守恒、分片合并 |
+| 幂等性（Idempotence） | `f(f(x)) == f(x)` | 字符串规范化、路径归一化、代码格式化、去重 |
+| 预言机差分（Oracle） | `fast_impl(x) == naive_ref(x)` | 用直观的暴力实现校验优化后的缓存、二分或向量化实现 |
+| 健壮性（No-Crash） | 对任意输入不抛未声明异常 | 解析器、路由匹配器、配置文件加载器 |
 
-下面是用 `Hypothesis` 编写的三大核心不变量实战代码（`strategies` 简写为 `st`）：
+下面是用 `Hypothesis` 编写的三组性质测试示例（使用 `@example` 可以把已知回归边界固定下来，确保每次运行都会验证）：
 
 ```python
 from collections import Counter
 from hypothesis import example, given, strategies as st
 
 
-# 被测函数 1：游程编码与解码（注意：故意留一个经典隐患——未处理数字字符或空串）
 def rle_encode(text: str) -> list[tuple[str, int]]:
     if not text:
         return []
@@ -416,14 +441,18 @@ def rle_decode(pairs: list[tuple[str, int]]) -> str:
     return "".join(ch * count for ch, count in pairs)
 
 
-# 性质 1：往返对称性 —— 任意 Unicode 字符串编码再解码必须逐字符还原
+def normalize_tags(tags: list[str]) -> list[str]:
+    return sorted({tag.strip().lower() for tag in tags if tag.strip()})
+
+
+# 性质 1：往返对称性
 @given(st.text())
-@example("")  # 显式钉死已知的关键回归边界，每次运行必先验证
+@example("")
 def test_rle_roundtrip(text: str) -> None:
     assert rle_decode(rle_encode(text)) == text
 
 
-# 性质 2：排序性质 —— 输出有序 + 元素多重集（每个元素的出现频次）严格守恒
+# 性质 2：排序有序且元素频次守恒
 @given(st.lists(st.integers()))
 def test_sort_invariants(nums: list[int]) -> None:
     result = sorted(nums)
@@ -432,37 +461,29 @@ def test_sort_invariants(nums: list[int]) -> None:
     assert Counter(result) == Counter(nums)
 
 
-# 性质 3：幂等性 —— 规范化函数连续执行两次的结果与执行一次完全一致
-def normalize_tags(tags: list[str]) -> list[str]:
-    return sorted({tag.strip().lower() for tag in tags if tag.strip()})
-
-
+# 性质 3：幂等性
 @given(st.lists(st.text(max_size=20)))
-def test_normalize_tags_is_idempotent(tags: list[str]) -> None:
+def test_normalize_tags_idempotent(tags: list[str]) -> None:
     once = normalize_tags(tags)
-    twice = normalize_tags(once)
-    assert twice == once
+    assert normalize_tags(once) == once
 ```
 
-### 自动收缩（Shrinking）的威力：从混沌反例提炼出最小复现
+如果只检查排序后相邻元素非递减，一个总是返回空列表的错误实现也能通过；补充元素计数 `Counter(result) == Counter(nums)` 后，才能排除丢元素或篡改元素值的实现。
 
-传统随机模糊测试（Fuzzing）最大的痛点是：好不容易随机撞出一个失败输入，结果是一个长达 500 个字符、充满生僻符号的恐怖列表，人眼根本没法调试。
+### 自动收缩（Shrinking）原理
 
-`Hypothesis` 最令人惊艳的能力是**自动收缩（Shrinking）**：一旦它用某个庞大复杂的输入触发了断言失败，它不会立刻停下来，而是会自动反复尝试**删减元素、缩短字符串、将数字向 `0` 逼近、将生僻字符简化为 `'a'` 或 `'0'`**，同时确认简化后的输入依然能复现同一个失败，直到收敛出**极简的最小反例（Minimal Counterexample）**，并将其存入本地 `.hypothesis/examples` 数据库确保下次运行第一时间重放该失败！
+普通随机模糊测试经常产生几百字符、难以阅读的失败样本。`Hypothesis` 在发现失败后，会自动执行**收缩（Shrinking）**：不断尝试删减元素、缩短字符串、把数值向 `0` 靠近、把生僻字符简化为常见字符，同时验证简化后的样本仍然复现同一个失败，最终输出最小反例（Minimal Counterexample），并记录到本地 `.hypothesis/examples` 数据库中，便于下次运行优先重放。
 
-下面用一段仅依赖标准库的迷你演示，直观感受“随机探索发现复杂反例 → 自动收缩提炼最小反例”的完整工作过程：
+下面用一段仅依赖标准库的简化演示，展示收缩过程如何从包含多个负数的反例收敛到最核心的空列表：
 
 ```python
-import random
-
-
 def buggy_average_positive(nums: list[int]) -> float:
-    """含隐患函数：当列表全是负数或 0 时过滤后为空，触发 ZeroDivisionError！"""
+    """缺陷：过滤后为空列表时触发 ZeroDivisionError。"""
     positives = [x for x in nums if x > 0]
     return sum(positives) / len(positives)
 
 
-def fails(nums: list[int]) -> bool:
+def triggers_bug(nums: list[int]) -> bool:
     try:
         buggy_average_positive(nums)
         return False
@@ -471,61 +492,61 @@ def fails(nums: list[int]) -> bool:
 
 
 def shrink_list(failing: list[int]) -> list[int]:
-    """极简收缩器：不断尝试删除元素与把数值向 0 靠近，同时保持失败复现。"""
     current = list(failing)
     changed = True
     while changed:
         changed = False
-        # 1. 尝试删掉任意一个元素，看是否依然失败
+        # 1. 尝试删去单个元素，确认仍能复现失败
         for i in range(len(current)):
             candidate = current[:i] + current[i + 1 :]
-            if fails(candidate):
+            if triggers_bug(candidate):
                 current = candidate
                 changed = True
                 break
         if changed:
             continue
-        # 2. 尝试把元素向 0 缩减（如 -87 -> 0）
+        # 2. 尝试将非零元素缩小为 0
         for i, val in enumerate(current):
             if val != 0:
                 candidate = current.copy()
                 candidate[i] = 0
-                if fails(candidate):
+                if triggers_bug(candidate):
                     current = candidate
                     changed = True
                     break
     return current
 
 
-rng = random.Random(7)
-# 第一步：随机探索撞出一个包含负数与零的复杂失败样本
 raw_counterexample = [-87, -3, 0, -412, -19]
-assert fails(raw_counterexample)
-
-# 第二步：自动收缩提炼出最纯粹的根因——空列表 [] 就会直接触发除零！
 minimal = shrink_list(raw_counterexample)
-assert minimal == []
+print("原始反例:", raw_counterexample, "触发失败:", triggers_bug(raw_counterexample))
+print("收缩后最小反例:", minimal, "触发失败:", triggers_bug(minimal))
 ```
 
----
+输出：
 
-## 打造高确定性测试套件与消灭脆弱测试（Flaky Tests）
+```text
+原始反例: [-87, -3, 0, -412, -19] 触发失败: True
+收缩后最小反例: [] 触发失败: True
+```
 
-**脆弱测试（Flaky Test）**是指在不修改任何代码的前提下，有时通过、有时失败的测试。它对工程团队的杀伤力极大：只要仓库里存在 3 条经常随机失败的测试，工程师很快就会对红色构建麻木，顺手重跑直到碰巧变绿——而真正致命的回归 Bug 就会趁机混入主干。
+## 消除脆弱测试（Flaky Tests）
 
-绝大多数 Flaky Tests 都可以归结为五大非确定性根源，每一种都有干净利落的工程根治方案：
+**脆弱测试（Flaky Test）**指代码未做改动时，测试有时通过、有时失败。只要仓库里存在少量频繁误报的测试，开发者就容易习惯性重跑 CI 直到通过，导致真正的回归缺陷被忽视。
 
-| 非确定性根源 | 典型坏代码症状 | 工程根治方案 |
+绝大多数脆弱测试源于以下五类非确定性因素：
+
+| 非确定性根源 | 常见症状 | 改进方式 |
 | :--- | :--- | :--- |
-| **1. 依赖真实墙上时钟与 `time.sleep()`** | `time.sleep(1.1)` 等待 TTL 过期；午夜 23:59:59 跨天跑 CI 时日期不匹配；CI 机器负载高时超时 | **依赖注入可控时钟** `clock: Callable[[], float] = time.monotonic`（或使用 `time-machine` / `freezegun`），让时间在测试中瞬时推进 |
-| **2. 依赖全局不可控随机源** | 直接调 `random.choice()`、`uuid.uuid4()` 做断言或抽样测试 | 注入显式种子实例 `rng: random.Random`（如 `random.Random(42)`），或仅断言不变量性质 |
-| **3. 依赖公网接口或写死本地端口** | 单测连真实外部 API；本地集成测试写死监听 `127.0.0.1:8080` 导致并行跑 CI 时 `Address already in use` | 单测零公网调用；本地临时测试服务器一律绑定 **端口 `0`**（`("127.0.0.1", 0)`），由操作系统自动分配空闲端口并反查 `getsockname()[1]` |
-| **4. 共享全局可变状态（顺序敏感）** | 模块级 `@lru_cache`、全局字典缓存、类属性列表未清理，单跑某文件通过、换顺序或全量跑失败 | 避免模块级可变单例；无法避免时用 `autouse=True` Fixture 在每条测试后 `.cache_clear()`；用 **`pytest-randomly`** 随机打乱测试顺序暴露隐藏耦合 |
-| **5. 依赖无序容器与异步盲等** | 对 `set` 转列表后的顺序做硬编码断言；异步测试用 `await asyncio.sleep(0.05)` 赌协程已执行完 | 对集合结果用 `set` 比较或先 `sorted()`；异步协作统一使用 `asyncio.Event` / `asyncio.Barrier` 精确同步 |
+| 真实墙上时钟与 `time.sleep()` | 用 `time.sleep(1.1)` 等待 TTL 过期；跨午夜日期错配；CI 负载高时偶发超时 | 注入可控时钟 `clock: Callable[[], float] = time.monotonic`（或使用 `time-machine` / `freezegun`） |
+| 全局不可控随机源 | 直接断言 `random.choice()` 或 `uuid.uuid4()` 的输出 | 注入独立种子实例 `random.Random(seed)`，或仅断言统计/结构不变量 |
+| 公网接口或固定本地端口 | 单测直连外部 API；本地服务写死 `8080`，并行测试时报 `Address already in use` | 单测隔离外部网络；本地临时服务绑定端口 `0` 由内核分配空闲端口 |
+| 共享全局可变状态 | 模块级 `@lru_cache`、全局字典或类属性未清理，单跑通过、换顺序或全量跑失败 | 避免模块级可变状态；必要时用 Fixture 在每条测试后 `.cache_clear()`，并用 `pytest-randomly` 检查 |
+| 无序容器与异步盲等 | 对 `set` 转列表后的顺序做硬编码断言；用 `await asyncio.sleep(0.05)` 等待协程 | 集合结果用 `set` 比较或先 `sorted()`；异步协作改用 `asyncio.Event` 或 `asyncio.Barrier` |
 
-### 实战 1：用可注入时钟 `clock: Callable[[], float]` 把 5 秒测试压缩到 0.1 毫秒
+### 注入可控时钟替代 `time.sleep()`
 
-永远不要在测试里写 `time.sleep(5)` 来测试缓存过期或限流器！只需给业务类增加一个默认值为 `time.monotonic` 的可选时钟参数，生产零改动，测试瞬间完成且 100% 确定：
+给带超时逻辑的类提供一个默认值为 `time.monotonic` 的可选时钟参数，生产调用零改动，测试则可以精确推进时间，无需真实等待：
 
 ```python
 from collections.abc import Callable
@@ -568,314 +589,300 @@ class TTLCache[K, V]:
         return value
 
 
-# 毫秒级确定性测试：无需任何 time.sleep()，边界精度精确到微秒！
 clock = FakeClock(initial=100.0)
 cache: TTLCache[str, str] = TTLCache(ttl_seconds=60.0, clock=clock)
-
 cache.set("session", "alice")
+
 clock.advance(59.999)
-assert cache.get("session") == "alice"  # 过期前 1ms 仍有效
+print("59.999s:", cache.get("session"))
 
 clock.advance(0.001)
-assert cache.get("session") is None     # 恰好到达 60.0s 精确失效
+print("60.000s:", cache.get("session"))
 ```
 
-### 实战 2：使用操作系统临时空闲端口 `0` 彻底消灭端口冲突
+输出：
 
-当集成测试需要拉起一个真实本地 Socket 或 HTTP 服务器时，切忌硬编码 `8000`、`8888` 等固定端口；绑定端口 `0` 后再读回实际分配的端口，即使 8 个 `pytest-xdist` 并行进程同时运行也绝对零冲突：
+```text
+59.999s: alice
+60.000s: None
+```
+
+### 绑定空闲端口 `0` 避免并行端口冲突
+
+本地集成测试需要拉起 Socket 或 HTTP 服务时，不要写死 `8000` 或 `8888`。将端口设为 `0`，由操作系统分配当前空闲端口，再通过 `getsockname()` 读回，即可安全支持多进程并行测试：
 
 ```python
 import socket
 
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-    srv.bind(("127.0.0.1", 0))  # 0 表示交由操作系统内核分配立即可用的临时空闲端口
+    srv.bind(("127.0.0.1", 0))
     srv.listen(1)
-    host, ephemeral_port = srv.getsockname()
-    assert host == "127.0.0.1"
-    assert ephemeral_port > 0
+    host, port = srv.getsockname()
+    print(f"临时监听地址: {host}:{port}")
 ```
 
-### 实战 3：用随机执行顺序与并行执行主动“排雷”
+### 用随机顺序与并行运行提前暴露隐性耦合
 
-隐藏的测试顺序依赖（Order-Dependent Flaky Tests）在固定字母序运行时可能潜伏半年都不报错，直到某天有人新增或重命名一个测试文件才突然爆炸。推荐在 CI 中启用两件“排雷神器”：
+顺序敏感的测试在按文件名固定排序运行时可能长期不报错，直到新增或重命名文件后才突然失败。建议在 CI 中结合使用 `pytest-randomly` 与 `pytest-xdist`：
 
 ```sh
-# 1. 使用 pytest-randomly 每次随机打乱测试模块与用例顺序（失败时控制台会打印 seed，可用 --randomly-seed=<seed> 100% 复现！）
+# 1. 随机打乱测试顺序；若某次失败，可用日志中打印的种子精确复现
 pytest --randomly-seed=last
 
-# 2. 使用 pytest-xdist 多进程并行运行，立刻暴露共享文件、固定端口与全局状态争用
+# 2. 多进程并行执行，及早暴露共享临时文件、固定端口与全局状态冲突
 pytest -n auto
 ```
 
-!!! note "发现顺序敏感故障后的标准定位法"
-    如果 `pytest-randomly` 在某次运行中以种子 `123456` 报错，而单跑失败用例却能通过，直接执行 `pytest --randomly-seed=123456` 稳定复现，然后配合二分法（`pytest-bisect` 或对半删减前序测试文件）很快就能揪出究竟是哪一条测试偷偷污染了全局缓存、环境变量或数据库表。
+如果某次运行在固定种子（例如 `123456`）下稳定失败，而单独运行失败用例又能通过，可以用 `pytest --randomly-seed=123456` 复现，再对前序测试文件做二分缩减，很快就能定位污染全局状态的具体用例。每次修复偶发失败后，应将缩小后的最小复现样例固化为回归测试。
 
----
+## 习题
 
-## 练习与实战
+??? question "习题 1：识别 100% 行覆盖率假象并杀死边界变异体"
 
-### 练习 1：揭穿“100% 行覆盖率”的假象并杀死边界变异体
-
-观察下面这段运费计算函数：
-
-```python
-def shipping_fee(weight_kg: float, *, is_remote_area: bool) -> int:
-    fee = 10
-    if weight_kg > 5.0:
-        fee += int((weight_kg - 5.0) * 4)
-    if is_remote_area:
-        surcharge = 15
-        fee += surcharge
-    return fee
-```
-
-1. 如果你只写一条测试 `assert shipping_fee(6.0, is_remote_area=True) == 29`，它的**行覆盖率**是多少？**分支覆盖率**是多少？它漏掉了哪些分支？
-2. 假设一个变异测试工具将 `if weight_kg > 5.0:` 改成了 `if weight_kg >= 5.0:`，且改了第二处逻辑导致精确 `weight_kg = 5.0` 或小额超重出现误差。请写出一段完整可运行的测试脚本，同时覆盖全部 4 条真/假分支，并证明它能杀死 `>` 变为 `>=`（在搭配向上取整计费如 `math.ceil(weight_kg - 5.0)` 或固定超重起跳费时）以及 `is_remote_area=False` 的隐藏错误。
-
-??? success "点击查看答案与解析"
-
-    1. **行覆盖率 vs 分支覆盖率剖析**：
-       - 单条测试 `shipping_fee(6.0, is_remote_area=True)` 会走入两个 `if` 内部，函数内全部 7 行可执行语句都会被执行，因此**行覆盖率高达 100%**；
-       - 但两个 `if` 各自都有一条隐式 `False` 跳转分支（`weight_kg <= 5.0` 与 `is_remote_area == False`），4 个总分支只走了 2 个，**分支覆盖率只有 50%**！如果 `fee` 初始逻辑出错或 `False` 分支存在副作用，这条测试完全无法察觉。
-
-    2. **分支完备 + 杀死变异体的完整验证代码**（以带超重基础附加费的典型业务规则为例，演示 `>` 被篡改为 `>=` 时边界 `5.0` 立刻报警）：
+    观察下面的运费计算函数：
 
     ```python
-    from collections.abc import Callable
-
-
-    def shipping_fee_v2(weight_kg: float, *, is_remote_area: bool) -> int:
-        """基础运费 10 元；严格超过 5.0kg 加收 8 元超重费；偏远地区加收 15 元。"""
+    def shipping_fee(weight_kg: float, *, is_remote_area: bool) -> int:
         fee = 10
         if weight_kg > 5.0:
             fee += 8
         if is_remote_area:
             fee += 15
         return fee
-
-
-    def shipping_fee_v2_mutant(weight_kg: float, *, is_remote_area: bool) -> int:
-        # 变异体：将 > 错写成 >=
-        fee = 10
-        if weight_kg >= 5.0:
-            fee += 8
-        if is_remote_area:
-            fee += 15
-        return fee
-
-
-    def run_branch_and_boundary_tests(fn: Callable[..., int]) -> None:
-        # 覆盖 (False, False) 且卡死精确上边界 5.0
-        assert fn(5.0, is_remote_area=False) == 10
-        # 覆盖 (True, False) 且卡死紧邻超重边界 5.01
-        assert fn(5.01, is_remote_area=False) == 18
-        # 覆盖 (False, True)
-        assert fn(3.0, is_remote_area=True) == 25
-        # 覆盖 (True, True)
-        assert fn(8.0, is_remote_area=True) == 33
-
-
-    # 原版全部通过
-    run_branch_and_boundary_tests(shipping_fee_v2)
-
-    # 变异体在精确边界 5.0 处立即被击杀
-    try:
-        run_branch_and_boundary_tests(shipping_fee_v2_mutant)
-    except AssertionError:
-        print("练习 1 验证通过：边界用例成功杀死 > 改为 >= 的变异体")
-    else:
-        raise AssertionError("变异体未能被杀死")
     ```
 
-### 练习 2：基于性质（Property-Based）验证自定义编码器与规范化函数
+    1. 如果只写一条测试 `assert shipping_fee(6.0, is_remote_area=True) == 33`，它的行覆盖率和分支覆盖率分别是多少？遗漏了哪些分支？
+    2. 如果变异体把 `weight_kg > 5.0` 改为 `weight_kg >= 5.0`，请写出能覆盖全部 4 条分支并杀死该变异体的测试函数。
 
-假设项目中实现了以下两个工具函数：
+    ??? note "参考解答"
 
-- `encode_kv(pairs: dict[str, str]) -> str` / `decode_kv(text: str) -> dict[str, str]`：用转义规则把字符串字典序列化为单行文本并还原；
-- `dedup_preserve_order(items: list[int]) -> list[int]`：对整数列表去重并严格保留首次出现的顺序。
+        1. **覆盖率分析**：
+           - 单条测试 `shipping_fee(6.0, is_remote_area=True)` 会进入两个 `if` 内部，函数内全部 7 行可执行语句都会运行，**行覆盖率为 100%**。
+           - 两个 `if` 各有真、假两条跳转分支，共 4 条分支，该用例只走了 2 条真分支，漏掉了 `weight_kg <= 5.0` 与 `is_remote_area is False` 两条隐式假分支，**分支覆盖率为 50%**。
 
-请思考并写出测试代码（使用标准库随机生成多组含特殊符号的样本即可直接运行，并附对应的 `Hypothesis` `@given` 思路），验证以下三条不变量：
+        2. **分支完备且可杀死边界变异体的测试代码**：
 
-1. **往返对称性**：哪怕键和值里包含 `=`、`;`、`\` 甚至空字符串，`decode_kv(encode_kv(d)) == d` 始终成立；
-2. **幂等性**：`dedup_preserve_order(dedup_preserve_order(xs)) == dedup_preserve_order(xs)`；
-3. **集合与长度不变量**：去重后元素集合不变（`set(out) == set(xs)`），且结果中绝无重复元素（`len(out) == len(set(out))`）。
+        ```python
+        from collections.abc import Callable
 
-??? success "点击查看答案与解析"
 
-    写序列化函数时，最容易忽略“值里面本身就包含分隔符 `=`、`;` 或转义符 `\`”的情况。借助性质测试的往返对称性检查，这类转义 Bug 会瞬间原形毕露：
+        def shipping_fee(weight_kg: float, *, is_remote_area: bool) -> int:
+            fee = 10
+            if weight_kg > 5.0:
+                fee += 8
+            if is_remote_area:
+                fee += 15
+            return fee
+
+
+        def shipping_fee_mutant(weight_kg: float, *, is_remote_area: bool) -> int:
+            fee = 10
+            if weight_kg >= 5.0:  # 变异体：> 改为 >=
+                fee += 8
+            if is_remote_area:
+                fee += 15
+            return fee
+
+
+        def verify_shipping_fee(fn: Callable[..., int]) -> None:
+            # 覆盖 (False, False)，并用临界点 5.0 捕获 > 与 >= 的差异
+            assert fn(5.0, is_remote_area=False) == 10
+            # 覆盖 (True, False)，紧邻超重边界 5.01
+            assert fn(5.01, is_remote_area=False) == 18
+            # 覆盖 (False, True)
+            assert fn(3.0, is_remote_area=True) == 25
+            # 覆盖 (True, True)
+            assert fn(8.0, is_remote_area=True) == 33
+
+
+        verify_shipping_fee(shipping_fee)
+        try:
+            verify_shipping_fee(shipping_fee_mutant)
+        except AssertionError:
+            print("边界用例 5.0 成功杀死变异体")
+        ```
+
+??? question "习题 2：为带转义的键值编解码器与保序去重函数编写性质测试"
+
+    假设需要测试以下两组工具函数：
+
+    - `encode_kv(pairs: dict[str, str]) -> str` / `decode_kv(text: str) -> dict[str, str]`：用 `=` 分隔键值、用 `;` 分隔条目、用 `\` 转义特殊字符。
+    - `dedup_preserve_order(items: list[int]) -> list[int]`：对整数列表去重并保留首次出现的顺序。
+
+    请实现上述函数，并编写性质测试验证：
+
+    1. 往返对称性：即使键值包含 `=`、`;`、`\` 或空字符串，`decode_kv(encode_kv(d)) == d` 始终成立；
+    2. 幂等性：`dedup_preserve_order(dedup_preserve_order(xs)) == dedup_preserve_order(xs)`；
+    3. 集合与无重复不变量：`set(out) == set(xs)` 且 `len(out) == len(set(out))`。
+
+    ??? note "参考解答"
+
+        序列化函数最容易出错的位置是值内本身包含分隔符或转义符。下面用固定种子构造含特殊符号的随机样本验证三条性质（使用 `Hypothesis` 时，可将循环替换为 `@given(st.dictionaries(st.text(), st.text()))` 与 `@given(st.lists(st.integers()))`）：
+
+        ```python
+        import random
+
+
+        def _escape(s: str) -> str:
+            return s.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;")
+
+
+        def encode_kv(pairs: dict[str, str]) -> str:
+            if not pairs:
+                return ""
+            return ";".join(f"{_escape(k)}={_escape(v)}" for k, v in pairs.items())
+
+
+        def decode_kv(text: str) -> dict[str, str]:
+            if text == "":
+                return {}
+            result: dict[str, str] = {}
+            buf: list[str] = []
+            key: str | None = None
+            escaped = False
+
+            for ch in text:
+                if escaped:
+                    buf.append(ch)
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == "=" and key is None:
+                    key = "".join(buf)
+                    buf.clear()
+                elif ch == ";":
+                    if key is None:
+                        raise ValueError("缺少键值分隔符 '='")
+                    result[key] = "".join(buf)
+                    key = None
+                    buf.clear()
+                else:
+                    buf.append(ch)
+
+            if escaped or key is None:
+                raise ValueError("转义未闭合或格式非法")
+            result[key] = "".join(buf)
+            return result
+
+
+        def dedup_preserve_order(items: list[int]) -> list[int]:
+            return list(dict.fromkeys(items))
+
+
+        rng = random.Random(2026)
+        alphabet = ["a", "b", "=", ";", "\\", " ", "中"]
+
+        def rand_str() -> str:
+            return "".join(rng.choices(alphabet, k=rng.randint(0, 8)))
+
+        for _ in range(200):
+            sample = {rand_str(): rand_str() for _ in range(rng.randint(0, 6))}
+            assert decode_kv(encode_kv(sample)) == sample
+
+        for edge in ({}, {"": ""}, {"a=b;c\\d": "\\=;"}):
+            assert decode_kv(encode_kv(edge)) == edge
+
+        for _ in range(200):
+            xs = [rng.randint(-5, 5) for _ in range(rng.randint(0, 20))]
+            once = dedup_preserve_order(xs)
+            assert dedup_preserve_order(once) == once
+            assert set(once) == set(xs)
+            assert len(once) == len(set(once))
+
+        print("性质验证全部通过")
+        ```
+
+??? question "习题 3：将脆弱的限流采样函数重构为确定性可测设计"
+
+    指出下面代码中导致测试脆弱或缓慢的三个设计缺陷，并将其重构为支持确定性测试的实现：
 
     ```python
-    import random
-
-
-    def _escape(s: str) -> str:
-        return s.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;")
-
-
-    def encode_kv(pairs: dict[str, str]) -> str:
-        if not pairs:
-            return ""
-        return ";".join(f"{_escape(k)}={_escape(v)}" for k, v in pairs.items())
-
-
-    def decode_kv(text: str) -> dict[str, str]:
-        if text == "":
-            return {}
-        result: dict[str, str] = {}
-        buf: list[str] = []
-        key: str | None = None
-        escaped = False
-
-        for ch in text:
-            if escaped:
-                buf.append(ch)
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == "=" and key is None:
-                key = "".join(buf)
-                buf.clear()
-            elif ch == ";":
-                if key is None:
-                    raise ValueError("缺少键值分隔符 '='")
-                result[key] = "".join(buf)
-                key = None
-                buf.clear()
-            else:
-                buf.append(ch)
-
-        if escaped or key is None:
-            raise ValueError("转义未闭合或格式非法")
-        result[key] = "".join(buf)
-        return result
-
-
-    def dedup_preserve_order(items: list[int]) -> list[int]:
-        return list(dict.fromkeys(items))
-
-
-    # --- 1. 使用固定种子构造包含 = ; \ 与空串的高对抗字典，验证往返对称性 ---
-    rng = random.Random(2026)
-    alphabet = ["a", "b", "=", ";", "\\", " ", "中"]
-
-    def rand_str() -> str:
-        return "".join(rng.choices(alphabet, k=rng.randint(0, 8)))
-
-    for _ in range(200):
-        sample = {rand_str(): rand_str() for _ in range(rng.randint(0, 6))}
-        assert decode_kv(encode_kv(sample)) == sample
-
-    # 显式验证极端空边界
-    assert decode_kv(encode_kv({})) == {}
-    assert decode_kv(encode_kv({"": ""})) == {"": ""}
-    assert decode_kv(encode_kv({"a=b;c\\d": "\\=;"})) == {"a=b;c\\d": "\\=;"}
-
-    # --- 2. 验证去重函数的幂等性与集合守恒性质 ---
-    for _ in range(200):
-        xs = [rng.randint(-5, 5) for _ in range(rng.randint(0, 20))]
-        once = dedup_preserve_order(xs)
-        twice = dedup_preserve_order(once)
-        assert twice == once                 # 幂等性
-        assert set(once) == set(xs)          # 元素集合守恒
-        assert len(once) == len(set(once))   # 无重复元素
-
-    print("练习 2 全部性质测试通过")
-    ```
-
-    在安装了 `Hypothesis` 的实际项目中，只需把上面手写循环替换为 `@given(st.dictionaries(st.text(), st.text()))` 与 `@given(st.lists(st.integers()))`，框架就会自动叠加边界生成与失败收缩能力。
-
-### 练习 3：将一段高脆弱度（Flaky）限流与采样代码重构为 100% 确定性可测设计
-
-下面是一段充满测试雷区的代码，请先指出其中**会导致测试脆弱或极慢的 3 个设计缺陷**，然后将其重构为支持完全确定性测试的版本并编写验证断言：
-
-```python
-import random
-import time
-
-_RECENT_HITS: list[float] = []
-
-
-def allow_and_sample(limit_per_minute: int, sample_rate: float) -> tuple[bool, bool]:
-    now = time.time()
-    # 清理 60 秒前的记录
-    while _RECENT_HITS and now - _RECENT_HITS[0] >= 60.0:
-        _RECENT_HITS.pop(0)
-    if len(_RECENT_HITS) >= limit_per_minute:
-        return False, False
-    _RECENT_HITS.append(now)
-    should_sample = random.random() < sample_rate
-    return True, should_sample
-```
-
-??? success "点击查看答案与解析"
-
-    **原代码的 3 大 Flaky 根源**：
-
-    1. **模块级全局可变列表 `_RECENT_HITS`**：所有测试共享同一份全局历史记录，导致测试之间相互污染、结果随执行顺序变化；
-    2. **直接调用真实墙上时钟 `time.time()`**：测试“60 秒窗口滑动过期”时被迫调用 `time.sleep(60)` 或做不精确等待，且 `time.time()` 受 NTP 校时影响可能回跳（应优先使用单调时钟 `time.monotonic` 并支持依赖注入）；
-    3. **直接调用全局随机源 `random.random()`**：抽样结果不可控，导致测试断言偶尔成功、偶尔失败。
-
-    **重构方案**：将状态封装为独立实例（消除全局共享），并通过构造函数注入可控时钟 `clock` 与可控随机数发生器 `rng`，让所有边界场景在 1 毫秒内 100% 确定性复现：
-
-    ```python
-    from collections import deque
-    from collections.abc import Callable
     import random
     import time
 
-
-    class RateLimitedSampler:
-        def __init__(
-            self,
-            limit_per_minute: int,
-            sample_rate: float,
-            *,
-            clock: Callable[[], float] = time.monotonic,
-            rng: random.Random | None = None,
-        ) -> None:
-            self._limit = limit_per_minute
-            self._sample_rate = sample_rate
-            self._clock = clock
-            self._rng = rng if rng is not None else random.Random()
-            self._hits: deque[float] = deque()
-
-        def allow_and_sample(self) -> tuple[bool, bool]:
-            now = self._clock()
-            while self._hits and now - self._hits[0] >= 60.0:
-                self._hits.popleft()
-            if len(self._hits) >= self._limit:
-                return False, False
-            self._hits.append(now)
-            return True, self._rng.random() < self._sample_rate
+    _RECENT_HITS: list[float] = []
 
 
-    # --- 100% 确定性毫秒级测试 ---
-    now_box = [1000.0]
-    sampler = RateLimitedSampler(
-        limit_per_minute=2,
-        sample_rate=0.5,
-        clock=lambda: now_box[0],
-        rng=random.Random(42),
-    )
-
-    # 前两次请求放行，第三次触发限流
-    allowed1, sample1 = sampler.allow_and_sample()
-    allowed2, sample2 = sampler.allow_and_sample()
-    allowed3, sample3 = sampler.allow_and_sample()
-    assert (allowed1, allowed2, allowed3) == (True, True, False)
-    assert sample3 is False
-
-    # 精确推进 59.99 秒：仍处于 60 秒窗口内，继续拦截
-    now_box[0] += 59.99
-    assert sampler.allow_and_sample() == (False, False)
-
-    # 再推进 0.01 秒（恰好满 60.0 秒）：旧记录滑出窗口，立刻恢复放行
-    now_box[0] += 0.01
-    allowed4, _ = sampler.allow_and_sample()
-    assert allowed4 is True
-
-    # 用相同种子验证抽样序列 100% 可复现
-    expected_rng = random.Random(42)
-    assert (sample1, sample2) == (expected_rng.random() < 0.5, expected_rng.random() < 0.5)
-    print("练习 3 验证通过：时间、随机源与状态均完全确定")
+    def allow_and_sample(limit_per_minute: int, sample_rate: float) -> tuple[bool, bool]:
+        now = time.time()
+        while _RECENT_HITS and now - _RECENT_HITS[0] >= 60.0:
+            _RECENT_HITS.pop(0)
+        if len(_RECENT_HITS) >= limit_per_minute:
+            return False, False
+        _RECENT_HITS.append(now)
+        return True, random.random() < sample_rate
     ```
+
+    ??? note "参考解答"
+
+        **三个设计缺陷**：
+
+        1. **模块级全局可变状态 `_RECENT_HITS`**：多条测试共享同一历史列表，执行顺序不同就会互相污染。
+        2. **直接依赖系统墙钟 `time.time()`**：测试 60 秒窗口滑动时难以避免等待，且墙钟可能因校时回跳；应改为默认使用 `time.monotonic` 并支持依赖注入。
+        3. **直接依赖全局随机源 `random.random()`**：抽样结果不可重复，导致断言偶发失败。
+
+        **重构与确定性测试**：将状态封装进类实例（同时用 `deque.popleft()` 将队头移除从 `O(n)` 降为 `O(1)`），并注入 `clock` 与 `rng`：
+
+        ```python
+        from collections import deque
+        from collections.abc import Callable
+        import random
+        import time
+
+
+        class RateLimitedSampler:
+            def __init__(
+                self,
+                limit_per_minute: int,
+                sample_rate: float,
+                *,
+                clock: Callable[[], float] = time.monotonic,
+                rng: random.Random | None = None,
+            ) -> None:
+                self._limit = limit_per_minute
+                self._sample_rate = sample_rate
+                self._clock = clock
+                self._rng = rng if rng is not None else random.Random()
+                self._hits: deque[float] = deque()
+
+            def allow_and_sample(self) -> tuple[bool, bool]:
+                now = self._clock()
+                while self._hits and now - self._hits[0] >= 60.0:
+                    self._hits.popleft()
+                if len(self._hits) >= self._limit:
+                    return False, False
+                self._hits.append(now)
+                return True, self._rng.random() < self._sample_rate
+
+
+        now = 1000.0
+        sampler = RateLimitedSampler(
+            limit_per_minute=2,
+            sample_rate=0.5,
+            clock=lambda: now,
+            rng=random.Random(42),
+        )
+
+        r1, s1 = sampler.allow_and_sample()
+        r2, s2 = sampler.allow_and_sample()
+        r3, s3 = sampler.allow_and_sample()
+        assert (r1, r2, r3) == (True, True, False) and s3 is False
+
+        now += 59.99
+        assert sampler.allow_and_sample() == (False, False)
+
+        now += 0.01  # 恰好满 60.0 秒，旧记录移出窗口
+        r4, _ = sampler.allow_and_sample()
+        assert r4 is True
+
+        expected_rng = random.Random(42)
+        assert (s1, s2) == (expected_rng.random() < 0.5, expected_rng.random() < 0.5)
+        print("确定性限流采样测试通过")
+        ```
+
+## 参考资料
+
+- [pytest Documentation](https://docs.pytest.org/)
+- [coverage.py — Branch coverage measurement](https://coverage.readthedocs.io/en/latest/branch.html)
+- [Hypothesis Documentation](https://hypothesis.readthedocs.io/)
+- [PEP 669 – Low Impact Monitoring for CPython](https://peps.python.org/pep-0669/)

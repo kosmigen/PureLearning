@@ -1,49 +1,98 @@
-# API 持久化、事务与生产部署
+# API 持久化与事务边界
 
-把一个接口在本地 `uvicorn --reload` 跑通只需十分钟，但让它在真实流量、并发事务竞争、数据库表结构变更、进程重启与容器弹性扩缩容下长年稳定运行，考验的则是**分层架构、事务边界、Schema 演进与可观测部署**这四项硬功夫。
+本文梳理 Web API 后端的数据持久化与上线实践，涵盖乐观并发控制、分层事务边界、SQLAlchemy 2.0 会话与预加载、Alembic 零停机迁移、响应后异步任务选型，以及生产探针、结构化日志与平滑停机。语法以 Python 3.12–3.14 为基准；除内置 `sqlite3` 演示外，第三方库示例基于 SQLAlchemy 2.0、Alembic、FastAPI、Uvicorn 与 `pydantic-settings`。
 
-本章将打通 Web API 迈向生产的最后一公里：从清晰的三层持久化架构和 SQLAlchemy 2.0 现代模式出发，深入 Alembic 零停机迁移、后台任务可靠性边界，最终落脚到生产健康探针、多进程部署模型与 `SIGTERM` 优雅停机清单。
+## 并发更新与乐观锁
 
----
+Web 请求通常是无状态的：客户端先读取一条记录，间隔一段时间后再提交修改，两次请求之间数据库中的记录可能已经被其他请求改写。把读取到的版本号随请求带回，并在同一条 `UPDATE` 语句中校验并递增版本号，即可通过**乐观锁（Optimistic Locking）**检测基于过期数据的写入。
 
-## 分层架构与持久化抽象
+下面用标准库内存 SQLite 演示两个客户端都读取到版本 `1` 后先后提交更新的结果：
 
-如果把 `SELECT` / `INSERT`、扣减库存、写审计日志与 HTTP 状态码判断全部糊在一个 200 行的 FastAPI 路由函数里，很快就会遇到三大灾难：业务规则无法脱离 HTTP 请求进行单元测试、换一次查询条件要改五个路由、不同入口（API、CLI 脚本、消息队列消费者）无法复用同一套事务编排。
+```python
+from contextlib import closing
+import sqlite3
 
-推荐采用轻量但边界清晰的三层职责拆分（无需过度套用臃肿的 Java 式抽象工厂）：
+with closing(sqlite3.connect(":memory:")) as db:
+    db.execute("CREATE TABLE item(id INTEGER PRIMARY KEY, stock INT, version INT)")
+    db.execute("INSERT INTO item VALUES(1, 10, 1)")
+    db.commit()
+
+    for new_stock in (8, 5):
+        with db:
+            cur = db.execute(
+                "UPDATE item SET stock = ?, version = version + 1 "
+                "WHERE id = ? AND version = ?",
+                (new_stock, 1, 1),
+            )
+            print("affected rows:", cur.rowcount)
+
+    print("final row:", db.execute("SELECT stock, version FROM item").fetchone())
+```
+
+输出：
+
+```text
+affected rows: 1
+affected rows: 0
+final row: (8, 2)
+```
+
+第一次更新命中版本 `1` 并将其递增为 `2`；第二次更新仍带条件 `version = 1`，因此影响行数为 `0`。需要注意的是，`rowcount == 0` 既可能是版本冲突，也可能是记录根本不存在——应用层应再做一次查询或按接口约定区分这两种情况：
+
+- 如果接口采用 HTTP 条件请求头 `ETag` 与 `If-Match`，版本不匹配时返回 `412 Precondition Failed`；
+- 如果版本号作为请求体字段传递，通常返回 `409 Conflict`，提示客户端重新拉取最新版本后决策。
+
+当同一行存在极高并发写入竞争（如热门商品扣减库存、账户余额变动）时，乐观锁的重试成本会上升，此时可在数据库事务内改用**悲观锁**（如 PostgreSQL 的 `SELECT ... FOR UPDATE`）或单条原子条件更新（`UPDATE ... SET stock = stock - ? WHERE id = ? AND stock >= ?`）。
+
+## 按业务操作划分事务 { #_1 }
+
+把 SQL 查询、多表写入、业务校验和 HTTP 状态码判断全部写进路由函数，会导致业务规则无法脱离 HTTP 层测试，且同一事务编排无法被 CLI 脚本或消息队列消费者复用。
+
+实践中常采用轻量三层拆分，每层保持清晰的职责边界：
 
 ```mermaid
 flowchart LR
     HTTP["HTTP 请求 / 响应"]
-    R["Route 层 (FastAPI Router)<br/>参数解析、鉴权依赖、HTTP 状态码映射"]
-    S["Service 层 (Use Cases)<br/>核心业务规则、跨表事务边界 commit/rollback"]
-    REPO["Repository 层 (Data Access)<br/>封装 SQLAlchemy 查询/写入，返回领域/ORM 实体"]
-    DB[("关系型数据库<br/>PostgreSQL / SQLite")]
+    R["Route 层 (FastAPI Router: 参数解析, 鉴权, 状态码映射)"]
+    S["Service 层 (Use Cases: 业务规则, 事务边界 commit/rollback)"]
+    REPO["Repository 层 (SQLAlchemy 读写, 返回实体)"]
+    DB[("关系型数据库 (PostgreSQL / SQLite)")]
 
     HTTP <--> R <--> S <--> REPO <--> DB
 ```
 
-**各层黄金铁律**：
+三层分工原则如下：
 
-- **Route 层**：只懂 HTTP（路径、Header、状态码、Pydantic 序列化），**不直接写 SQL / ORM 查询语句**，也不直接调用 `session.commit()`；
-- **Service 层**：持有**事务单元（Unit of Work）边界**——只有业务层知道“扣减库存 + 创建订单 + 写入幂等记录”必须同生共死（同一事务 `commit()` 或一起 `rollback()`）；
-- **Repository 层**：只负责数据存取（如 `get_by_id`、`add`、`list_by_cursor`），内部只调用 `session.flush()` 获取自增主键或提前触发约束检查，**绝不私自调用 `commit()`**，把提交控制权交还给上层 Service！
+- **Route 层**：负责 HTTP 协议细节（路径、请求头、响应模型、错误码映射），不直接编写 SQL / ORM 查询，也不调用 `session.commit()`。
+- **Service 层**：持有**事务单元（Unit of Work）**边界。只有业务用例清楚哪些写操作必须保持原子性（例如“扣减库存 + 创建订单 + 记录幂等键”要么一起 `commit()`，要么一起 `rollback()`）。
+- **Repository 层**：封装具体的数据读写（如 `get_by_id`、`add`、`list_by_cursor`）。需要提前获取自增主键或校验数据库唯一约束时可调用 `session.flush()`，但不在 Repository 内部自行 `commit()`，将提交控制权保留给上层 Service。
 
----
+## 会话与并发 { #sqlalchemy-20 }
 
-## SQLAlchemy 2.0 现代模式与异步陷阱
-
-SQLAlchemy 2.0 引入了完整的 PEP 484 类型安全宣言式建模（`DeclarativeBase` + `Mapped[T]` + `mapped_column()`）和统一的 `select(...)` 查询风格，全面取代了 1.x 时代无类型推导的 `Column(...)` 与旧式 `session.query(...)`。
+数据库 `Session` 保存当前事务状态与身份映射（Identity Map）缓存。**每个独立并发请求或协程任务都必须持有独立的会话实例**，不能把同一个 `AsyncSession` 同时传给 `asyncio.gather()` 中的多个并发协程。
 
 ### 类型安全模型与显式预加载
 
-在定义一对多关联（如 `User` -> `Order`）时，线上最臭名昭著的性能杀手是 **N+1 查询**；而在 **`AsyncSession`** 中，SQLAlchemy 甚至**直接禁止隐式懒加载（Lazy Loading）**——一旦你在属性访问时触发隐式 SQL，它会立即抛出 `MissingGreenlet` 异常。正确做法是在 `relationship()` 中将默认加载策略设为 `lazy="raise"`（开发期就强制暴露遗漏！），并在需要关联数据的查询中显式使用 **`selectinload()`**（一对多首选）或 **`joinedload()`**（多对一首选）。
+定义一对多关联（如 `Customer` 与 `Order`）时，访问关联属性若触发隐式查询，同步代码里会酿成 **N+1 查询**问题；而在 `AsyncSession` 中，SQLAlchemy 禁止在普通属性访问时隐式触发异步 I/O，一旦发生懒加载就会直接抛出 `MissingGreenlet` 异常。
+
+推荐做法是在 `relationship()` 中将默认策略设为 `lazy="raise"`，让遗漏预加载在开发与测试期立即暴露；需要关联数据时，在查询语句中显式调用 `selectinload()`（一对多首选，发两条批量 SQL）或 `joinedload()`（多对一首选，通过 `LEFT OUTER JOIN` 一次取回）：
 
 ```python
 from datetime import datetime, timezone
-from sqlalchemy import ForeignKey, Integer, String, DateTime, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
+
+from sqlalchemy import DateTime, ForeignKey, Integer, String, select
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    mapped_column,
+    relationship,
+    selectinload,
+)
 
 
 class Base(DeclarativeBase):
@@ -60,38 +109,43 @@ class Customer(Base):
         default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    # 设为 lazy="raise"，杜绝隐式懒加载引发 N+1 查询或异步 MissingGreenlet 报错
-    orders: Mapped[list["Order"]] = relationship(back_populates="customer", lazy="raise")
+    # 设为 lazy="raise"，防止隐式懒加载引发 N+1 或 MissingGreenlet
+    orders: Mapped[list["Order"]] = relationship(
+        back_populates="customer", lazy="raise"
+    )
 
 
 class Order(Base):
     __tablename__ = "orders"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True, nullable=False)
+    customer_id: Mapped[int] = mapped_column(
+        ForeignKey("customers.id"), index=True, nullable=False
+    )
     sku: Mapped[str] = mapped_column(String(64), nullable=False)
     amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     customer: Mapped[Customer] = relationship(back_populates="orders", lazy="raise")
 
 
-# 创建异步引擎与会话工厂
 engine = create_async_engine(
     "postgresql+asyncpg://app:secret@db.internal:5432/orders",
-    pool_size=10,        # 常驻连接数（按 Worker 数与数据库 max_connections 严格规划）
+    pool_size=10,        # 常驻连接数（需结合 Worker 数与数据库上限计算）
     max_overflow=20,     # 突发流量额外允许借用的临时连接数
-    pool_pre_ping=True,  # 借出连接前探活，自动剔除因数据库重启/防火墙断开的僵尸连接
+    pool_pre_ping=True,  # 借出连接前探活，自动剔除因网络闪断/重启失效的连接
 )
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
     class_=AsyncSession,
     autoflush=False,
-    expire_on_commit=False,  # 异步场景铁律！防止 commit() 后访问对象属性触发隐式刷新报错
+    expire_on_commit=False,  # 异步场景必备：避免 commit() 后读取属性触发隐式刷新报错
 )
 
 
-async def fetch_customer_with_orders(session: AsyncSession, customer_id: int) -> Customer | None:
-    """使用 selectinload 仅发 2 条批量 SQL 预加载客户及其订单，零 N+1 查询。"""
+async def fetch_customer_with_orders(
+    session: AsyncSession, customer_id: int
+) -> Customer | None:
+    """使用 selectinload 显式预加载订单集合，避免 N+1 查询。"""
     stmt = (
         select(Customer)
         .options(selectinload(Customer.orders))
@@ -100,19 +154,20 @@ async def fetch_customer_with_orders(session: AsyncSession, customer_id: int) ->
     return await session.scalar(stmt)
 ```
 
-### 请求级 `Session` 依赖与异常自动回滚
+### 请求级 `Session` 依赖与异常回滚
 
-通过 FastAPI `yield` 依赖为每次请求分配独立的 `AsyncSession`：一旦路由或服务层抛出任何未捕获异常，在 `except` 分支立即执行 `await session.rollback()`，防止失效事务污染连接池，并在 `finally` 中归还连接。
+在 FastAPI 中使用 `yield` 依赖为每次请求创建独立的 `AsyncSession`：发生未捕获异常时立即 `rollback()`，避免脏事务污染归还给连接池的连接，最后由 `async with` 上下文安全关闭会话。
 
 ```python
 from collections.abc import AsyncIterator
 from typing import Annotated
+
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def get_db_session() -> AsyncIterator[AsyncSession]:
-    """每个 HTTP 请求分配独立 Session；异常自动回滚并可靠归还连接池。"""
+    """为每次请求分配独立会话；异常时回滚并在退出时归还连接池。"""
     async with AsyncSessionLocal() as session:
         try:
             yield session
@@ -124,22 +179,24 @@ async def get_db_session() -> AsyncIterator[AsyncSession]:
 DBSession = Annotated[AsyncSession, Depends(get_db_session)]
 ```
 
-### 同步 `Session` vs 异步 `AsyncSession` 选型对照
+### 同步 `Session` 与异步 `AsyncSession` 对比
 
 | 维度 | 同步 `Session`（`psycopg` / `sqlite3`） | 异步 `AsyncSession`（`asyncpg` / `psycopg` async） |
 | :--- | :--- | :--- |
-| **对应 FastAPI 路由类型** | **必须搭配普通 `def` 路由**（自动走 AnyIO 线程池） | **搭配 `async def` 路由**（直接跑在事件循环） |
-| **并发上限特征** | 受制于线程池大小（默认 40）与数据库连接池大小 | 高并发 I/O 聚合时内存极省，但**仍受数据库自身连接数与锁竞争上限约束** |
-| **`expire_on_commit`** | 默认 `True`（commit 后读字段会偷偷再发一条 SQL） | **必须显式设为 `False`** |
-| **适用建议** | 团队熟悉同步 ORM、生态插件多、常规中小型企业后台首选 | 高并发 I/O 网关、同时聚合多路下游异步 HTTP/Redis/DB 的现代微服务首选 |
+| 对应 FastAPI 路由类型 | 搭配普通 `def` 路由（由 AnyIO 线程池执行） | 搭配 `async def` 路由（直接在事件循环中执行） |
+| 并发瓶颈特征 | 受工作线程池容量（默认 40）与数据库连接池共同限制 | 高并发多路 I/O 聚合时内存占用更低，但仍受数据库连接上限与行锁竞争制约 |
+| `expire_on_commit` | 默认 `True`（提交后再读属性会再次发 SQL 刷新） | 必须显式设为 `False` |
+| 适用场景 | 常规 CRUD 后台、团队偏同步生态或依赖同步扩展库 | 高并发 I/O 网关、单请求同时聚合数据库/缓存/下游异步 HTTP 的服务 |
 
-下面我们用 Python 内置 `sqlite3` 写出一个**无需安装第三方库即可直接运行**的分层事务示例（Route -> Service -> Repository），清晰演示“事务成功提交”与“中途异常自动原子回滚”的真实效果：
+### 标准库 `sqlite3` 分层事务与回滚示例
+
+下面不依赖第三方库，用标准库 `sqlite3` 演示 `Repository` 与 `Service` 协作完成原子转账：正常转账一起提交，中途触发业务异常则自动回滚已执行的借方扣款。
 
 ```python
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import sqlite3
-from typing import Iterator
 
 
 @dataclass(frozen=True)
@@ -149,7 +206,7 @@ class AccountRecord:
 
 
 class AccountRepository:
-    """Repository 层：仅封装 SQL 读写，绝不私自调用 commit()。"""
+    """Repository 层：仅封装 SQL 读写，不调用 commit()。"""
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
@@ -170,7 +227,7 @@ class AccountRepository:
 
 @contextmanager
 def transaction_scope(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """显式事务上下文：成功则 commit，任何异常立即 rollback。"""
+    """显式事务边界：正常退出提交，任何异常立即回滚。"""
     try:
         yield conn
         conn.commit()
@@ -180,7 +237,7 @@ def transaction_scope(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 class TransferService:
-    """Service 层：编排业务校验与原子事务边界。"""
+    """Service 层：执行业务校验并持有事务边界。"""
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
@@ -197,113 +254,113 @@ class TransferService:
             if src.balance_cents < amount_cents:
                 raise ValueError("源账户余额不足")
             self._repo.update_balance(from_id, src.balance_cents - amount_cents)
-            # 模拟写完借方后若目标账户被冻结触发异常，验证借方扣款会被完整回滚
             if to_id == "acc_frozen":
                 raise RuntimeError("目标账户已冻结，中止入账")
             self._repo.update_balance(to_id, dst.balance_cents + amount_cents)
 
 
-# --- 本地内存 SQLite 验证原子事务与回滚 ---
 db = sqlite3.connect(":memory:", isolation_level=None)
-db.execute("CREATE TABLE accounts (account_id TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL)")
-db.execute("INSERT INTO accounts VALUES ('acc_a', 10000), ('acc_b', 2000), ('acc_frozen', 0)")
-db.isolation_level = ""  # 开启标准隐式事务控制
+db.execute(
+    "CREATE TABLE accounts (account_id TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL)"
+)
+db.execute(
+    "INSERT INTO accounts VALUES ('acc_a', 10000), ('acc_b', 2000), ('acc_frozen', 0)"
+)
+db.isolation_level = ""  # 开启标准事务控制
 
 service = TransferService(db)
 repo = AccountRepository(db)
 
-# 1. 正常转账成功提交
 service.transfer("acc_a", "acc_b", 3000)
-assert repo.get("acc_a") == AccountRecord("acc_a", 7000)
-assert repo.get("acc_b") == AccountRecord("acc_b", 5000)
+print("正常转账后:", repo.get("acc_a"), repo.get("acc_b"))
 
-# 2. 中途失败触发回滚：acc_a 余额保持 7000，绝不会凭空蒸发 1000 分！
 try:
     service.transfer("acc_a", "acc_frozen", 1000)
-except RuntimeError:
-    pass
+except RuntimeError as err:
+    print("异常中止:", err)
 
-assert repo.get("acc_a") == AccountRecord("acc_a", 7000)
-assert repo.get("acc_frozen") == AccountRecord("acc_frozen", 0)
-print("分层事务提交与异常原子回滚验证通过！")
+print("回滚后余额:", repo.get("acc_a"), repo.get("acc_frozen"))
 ```
 
----
+输出：
 
-## 数据库 Schema 演进与 Alembic 零停机迁移
+```text
+正常转账后: AccountRecord(account_id='acc_a', balance_cents=7000) AccountRecord(account_id='acc_b', balance_cents=5000)
+异常中止: 目标账户已冻结，中止入账
+回滚后余额: AccountRecord(account_id='acc_a', balance_cents=7000) AccountRecord(account_id='acc_frozen', balance_cents=0)
+```
 
-初学者常在应用启动时顺手写一句 `Base.metadata.create_all(engine)`。**这条语句在生产环境绝对禁止用于表结构演进**：
+## 迁移表结构 { #schema-alembic }
 
-- 它**只会创建尚不存在的新表**，对已有表新增列、改类型、加约束、建索引或删列完全无能为力；
-- 多进程 Worker 或多个 Kubernetes Pod 同时启动时，并发执行 `create_all` 极易触发元数据锁竞争或建表报错；
-- 没有任何版本审计历史，也无法回滚。
+### 为什么不在应用启动时调用 `create_all`
 
-SQLAlchemy 生态的标准迁移工具是 **Alembic**，它把每一次数据库结构变更都变成纳入 Git 版本控制、可审查、可回放、可回滚的 Python 迁移脚本：
+开发原型时常见的 `Base.metadata.create_all(engine)` 不能用于生产环境的表结构演进：
+
+- 它只创建尚未存在的表，无法处理加列、修改字段类型、增删约束或新建索引；
+- 多 Worker 或多 Pod 同时启动时，并发执行建表语句容易引发元数据锁竞争或报错；
+- 缺少版本历史与回滚脚本，难以审计和复现。
+
+SQLAlchemy 生态使用 **Alembic** 将每次表结构变更记录为纳入 Git 管理的 Python 迁移脚本：
 
 ```bash
-# 1. 根据 ORM 模型与当前数据库差异自动生成迁移草稿
+# 1. 根据 ORM 元数据与当前数据库差异生成迁移脚本草稿
 alembic revision --autogenerate -m "add_orders_idempotency_key"
 
-# 2. 【强制人工审查！】检查生成的 migrations/versions/<rev>_*.py：
-#    - 重命名列会被 autogenerate 误判为 "DROP 旧列 + ADD 新列"（直接删数据！）
-#    - 检查大表索引是否需要 PostgreSQL CREATE INDEX CONCURRENTLY 避免锁表写阻塞
+# 2. 人工审查生成的 migrations/versions/<rev>_*.py：
+#    - 列重命名容易被 autogenerate 误判为 DROP 旧列 + ADD 新列（会丢失数据）
+#    - 大表建索引在 PostgreSQL 中应改用 CREATE INDEX CONCURRENTLY 避免阻塞写入
 #    - 确认 downgrade() 回滚路径同样安全可用
 
-# 3. 在预发/生产环境通过独立迁移 Job（而非应用启动钩子）执行升级
+# 3. 通过独立发布/迁移 Job 执行升级（不要放到应用启动钩子）
 alembic upgrade head
 
-# 4. 验证回滚与再次升级的幂等安全性（在测试环境演练）
+# 4. 在测试环境验证回滚与重新升级的幂等性
 alembic downgrade -1 && alembic upgrade head
 ```
 
-### 零停机迁移：扩展—收缩（Expand-and-Contract）策略
+### 兼容新旧版本的扩展—收缩迁移
 
-在滚动发布（Rolling Update）期间，旧版本应用 Pod 与新版本应用 Pod 会在几分钟内**同时连接同一个数据库**。如果你一步直接 `RENAME COLUMN full_name TO display_name` 或删除某列，旧版本 Pod 会瞬间大面积报错 `UndefinedColumn`！
+滚动发布（Rolling Update）期间，旧版与新版应用实例会同时连接同一个数据库。直接执行 `RENAME COLUMN` 或删除旧列，会导致仍在服务的旧实例立刻抛出 `UndefinedColumn`。
 
-生产零停机改表的标准范式是**扩展—收缩（Expand-and-Contract）三阶段发布**：
+零停机改表通常采用**扩展—收缩（Expand-and-Contract）**三阶段策略：
 
 ```mermaid
 flowchart LR
-    S1["阶段 1：Expand（扩展）<br/>1. Alembic 新增可空新列 display_name<br/>2. 发布新代码：双写 full_name + display_name<br/>3. 后台分批回填历史数据"]
-    S2["阶段 2：Migrate（切换读取）<br/>1. 校验历史回填 100% 一致<br/>2. 发布代码改为只读 display_name<br/>3. 为 display_name 加上 NOT NULL 约束"]
-    S3["阶段 3：Contract（收缩清理）<br/>1. 发布代码停止写入旧列 full_name<br/>2. Alembic 迁移安全删除旧列 full_name"]
+    S1["1. Expand: 新增可空新列, 新代码双写新旧列, 分批回填历史数据"]
+    S2["2. Migrate: 核对新旧列一致, 切换读取新列, 补充 NOT NULL 约束"]
+    S3["3. Contract: 停止写入旧列, 确认无旧实例读取后删除旧列"]
 
     S1 --> S2 --> S3
 ```
 
----
+## 响应之后的工作 { #backgroundtasks-vs }
 
-## 异步后台任务边界：`BackgroundTasks` vs 独立持久化队列
+当接口需要触发非核心路径的后续动作（发邮件、生成报表、回调 Webhook、批量向量化）时，需要明确区分进程内后台任务与独立持久化任务队列：
 
-当接口需要触发非核心同步路径的耗时动作（发送邮件、生成 PDF 账单、调用大模型批量向量化、推送 Webhook 通知）时，工程师必须在两种后台执行机制间做出严格区分：
-
-| 对比维度 | FastAPI `BackgroundTasks` | 独立消息队列 Worker（Redis + **ARQ** / **Taskiq** / **Celery**） |
+| 对比维度 | FastAPI `BackgroundTasks` | 独立消息队列 Worker（Redis + ARQ / Taskiq / Celery） |
 | :--- | :--- | :--- |
-| **执行载体** | 与当前 HTTP 请求处于**同一个 Web Worker 进程内** | 独立的后台 Worker 进程集群，与 Web API 解耦 |
-| **进程重启 / OOM 崩溃时** | **内存中排队任务瞬间永久丢失** | 任务持久化在 Redis / RabbitMQ / PostgreSQL 中，重启自动恢复 |
-| **失败自动重试与死信队列** | 无内置机制 | 原生支持指数退避重试、最大重试次数、死信队列（DLQ）与定时任务 |
-| **资源隔离性** | 耗时任务会抢占 Web Worker 的 CPU 与线程池资源 | 独立扩缩容，重任务绝不拖慢在线 API 延迟 |
-| **正确适用场景** | 极轻量（< 100ms）、**允许偶发丢失**的收尾动作（写非关键埋点、刷新本地缓存） | **任何绝不允许丢单的可靠业务**：发支付回调、发邮件/短信、导出大文件、LLM 批处理 |
+| 执行载体 | 与当前 HTTP 请求位于同一个 Web Worker 进程内 | 独立的后台 Worker 进程集群，与 Web 服务解耦 |
+| 进程重启 / OOM 时 | 内存中排队的任务直接丢失 | 任务持久化在 Redis / RabbitMQ / 数据库中，重启可恢复 |
+| 重试与死信队列 | 无内置机制 | 支持指数退避重试、最大重试上限、死信队列（DLQ）与定时调度 |
+| 资源隔离 | 耗时或高内存任务会拖慢在线 API 延迟 | 独立扩缩容，不影响在线接口响应 |
+| 适用场景 | 耗时极短（通常 `< 100ms`）且允许偶发丢失的轻量收尾（如非关键埋点） | 不可丢失的可靠业务（支付通知、邮件/短信、大文件导出、批处理任务） |
 
-!!! warning "常见生产误区：拿 `BackgroundTasks` 发交易通知或导出大报表"
-    一旦发布新版本触发容器重启，或某次大报表把内存吃满触发 OOMKilled，所有排在 `BackgroundTasks` 里的任务都会悄无声息地消失。凡是业务上“丢了会被客户投诉”的异步工作，一律写入持久化任务队列（高一致性场景甚至需采用 **Transactional Outbox 事务发件箱模式**，在同一个数据库事务里写业务表和发件箱表）。
+> 如果业务要求“不能丢单”，就不能用 `BackgroundTasks` 处理。对于强一致场景，即使使用独立消息队列，也要考虑“数据库刚 `commit()` 完、进程在投递消息前崩溃”的窗口期——此时应采用 **Transactional Outbox（事务发件箱）模式**，在同一个数据库事务里写入业务表和发件箱表，再由后台轮询器或 CDC 进程可靠转发到消息队列。
 
----
+## 部署时观察什么 { #_3 }
 
-## 生产可观测性与部署清单
+生产排障需要把接口的错误率、P95/P99 延迟与数据库连接池等待、长事务耗时及后台队列积压关联起来观察。
 
-代码写完只是完成了一半，一个真正能上线扛流量的 FastAPI 服务必须配齐以下五项生产基建：
+### 分离存活探针（`/healthz`）与就绪探针（`/readyz`）
 
-### 1. 存活探针（`/healthz`）与就绪探针（`/readyz`）严格分离
+容器编排与负载均衡通常配置两类探针，职责不能混用：
 
-这是 Kubernetes / 负载均衡部署中最容易写反的配置：
+- **存活探针 `GET /healthz`（Liveness）**：仅验证当前进程和事件循环是否仍在响应，直接返回 `200 {"status": "alive"}`。不要在 `/healthz` 里访问数据库或外部依赖，否则数据库短暂抖动几秒时，编排平台会误判所有应用实例死亡并集中重启，引发级联雪崩。
+- **就绪探针 `GET /readyz`（Readiness）**：验证该实例当前是否适合承接新流量，例如在短超时内执行轻量 `SELECT 1` 确认数据库连接可用，并检查进程是否已进入停机排水状态。检查失败时返回 `503 Service Unavailable`，负载均衡会将该实例暂时移出转发池而不重启进程；依赖恢复后再自动接流。
 
-- **存活探针 `GET /healthz`（Liveness）**：只检查**当前应用进程本身有没有死锁或事件循环彻底卡死**，直接返回 `200 {"status": "ok"}`。**绝对不要在 `/healthz` 里查数据库或下游服务！** 否则数据库抖动 5 秒时，K8s 会误以为所有 Web Pod 都死了而疯狂重启整个集群，引发级联雪崩。
-- **就绪探针 `GET /readyz`（Readiness）**：检查**该实例是否已准备好承接流量**（如执行轻量的 `SELECT 1` 检测数据库连接池可用、且进程尚未进入优雅停机排水状态）。失败时返回 `503 Service Unavailable`，负载均衡器会把它临时摘出流量池，但不会杀掉进程；数据库恢复后自动重新接流。
+### 结构化 JSON 日志与 `contextvars` 关联
 
-### 2. 结构化 JSON 日志与 `contextvars` 请求关联
-
-生产环境严禁使用裸 `print()`。应当通过标准库 `contextvars.ContextVar` 保存当前请求的 `request_id`（异步协程切换时自动隔离上下文，绝不串号！），结合 JSON 日志格式让每一行来自 Route、Service、Repository 的日志自动带上 `request_id`、`method`、`path`、`status_code` 和 `duration_ms`，方便在 Grafana Loki / Datadog / ELK 中一键串联整条请求链路。
+生产日志应输出单行结构化 JSON 而非散落的 `print()`，便于日志系统按字段索引。在异步服务中，同一线程内并发运行着多个请求协程，不能把 `request_id` 存放在全局变量或 `threading.local()` 中（会发生串号），而应使用标准库 `contextvars.ContextVar` 实现协程级隔离：
 
 ```python
 import contextvars
@@ -311,11 +368,13 @@ import json
 import logging
 import sys
 
-request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "request_id", default="-"
+)
 
 
 class JsonLogFormatter(logging.Formatter):
-    """输出结构化单行 JSON 日志，并自动注入当前协程的 request_id。"""
+    """输出单行 JSON 日志，自动附加当前协程的 request_id。"""
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, object] = {
@@ -343,22 +402,23 @@ finally:
     request_id_var.reset(token)
 ```
 
-### 3. 12-Factor 环境变量配置注入
+输出：
 
-数据库连接串、JWT 密钥、日志级别、CORS 允许域名必须与代码解耦，全部通过环境变量（配合 `pydantic-settings` 的 `BaseSettings` 在启动阶段强校验，缺关键密钥直接快速失败退出，绝不带着空密钥上线）。严禁把 `.env` 生产密钥提交进 Git 仓库。
+```text
+{"level": "INFO", "logger": "api.demo", "request_id": "req_8f2a9c10", "message": "订单创建成功"}
+```
 
-### 4. 多进程 Worker 部署模型与反向代理信任边界
+### 环境变量配置、Worker 模型与代理信任边界
 
-Python 单进程受限于单核 CPU，因此部署时有两种标准多核利用模型：
+- **12-Factor 配置注入**：数据库连接串、签名密钥、日志级别和 CORS 白名单全部通过环境变量注入，使用 `pydantic-settings` 的 `BaseSettings` 在启动阶段强校验，缺少关键配置时直接失败退出，不把生产 `.env` 提交进版本库。
+- **多核 Worker 与连接池核算**：
+  - 物理机 / 虚拟机部署：使用 `uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4`，同时核算 `总 Worker 数 * (pool_size + max_overflow) < 数据库 max_connections`（保留运维与迁移连接余量）；
+  - 容器 / Kubernetes 部署：常见做法是每个容器只运行 1 个单进程 Uvicorn，把进程重启、CPU 配额与水平扩缩容交给 Kubernetes ReplicaSet + HPA 统一管理，内存与日志监控更清晰。
+- **反向代理头信任边界**：应用位于 Nginx / Envoy / Cloudflare 之后时，给 Uvicorn 传入 `--proxy-headers --forwarded-allow-ips="10.0.0.0/8"`，只信任明确的内网代理网段。面向公网部署时不要盲目配置 `*`，否则客户端可伪造 `X-Forwarded-For` 绕过基于 IP 的限流策略。
 
-- **物理机 / 虚拟机部署**：使用 `uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4`（经验起点为 `CPU 核数` 或 `2 * CPU + 1`，同时务必注意 `Worker 数 * 单进程数据库连接池上限 < 数据库 max_connections`！）。
-- **容器化 / Kubernetes 部署（现代首选）**：**每个容器只跑 1 个单进程 Uvicorn**（例如 `uvicorn app.main:app --host 0.0.0.0 --port 8000`），把进程守护、CPU 配额限制、OOM 重启与水平扩缩容全部交给 Kubernetes ReplicaSet + HPA 统一编排，日志采集与内存监控最干净可控。
+### `SIGTERM` 平滑停机
 
-此外，当 FastAPI 部署在 Nginx / Envoy / Cloudflare 反向代理之后时，必须开启代理头解析（Uvicorn 命令行传入 `--proxy-headers --forwarded-allow-ips="10.0.0.0/8"`，**仅信任你自己的内网代理网段，绝不要在直面公网时盲配 `*`**），否则攻击者可以随意伪造 `X-Forwarded-For` 绕过基于 IP 的限流器。
-
-### 5. `SIGTERM` 优雅停机（Graceful Shutdown）
-
-发布新版本或缩容时，编排平台会先向容器发送 `SIGTERM` 信号，等待宽限期（如 K8s 默认 `terminationGracePeriodSeconds: 30`）后才强杀 `SIGKILL`。完整的零报错发布流水线如下：
+版本发布或缩容时，平台先发送 `SIGTERM`，在宽限期（如 Kubernetes 默认 `terminationGracePeriodSeconds: 30`）后再发送 `SIGKILL`。完整的平滑下线流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -366,210 +426,251 @@ sequenceDiagram
     participant APP as FastAPI + Uvicorn 进程
     participant DB as 数据库连接池
 
-    K8S->>APP: 1. 发送 SIGTERM 准备下线，同时从转发池摘除该 Pod
-    Note over APP: 2. /readyz 立即返回 503，停止接收新 TCP 连接
-    Note over APP: 3. 继续把已在处理中的在途请求完整执行完并返回响应
-    APP->>DB: 4. 触发 lifespan yield 之后清理段：关闭连接池并刷盘日志
-    APP-->>K8S: 5. 退出码 0 干净结束（全程零 502 / 零半截事务）
+    K8S->>APP: 1. 发送 SIGTERM，同时从转发列表摘除该实例
+    Note over APP: 2. /readyz 返回 503，停止接收新连接
+    Note over APP: 3. 继续处理并响应已进入的在途请求
+    APP->>DB: 4. 执行 lifespan yield 后清理段，关闭连接池
+    APP-->>K8S: 5. 以退出码 0 结束，避免 502 与半截事务
 ```
 
-!!! tip "上线前生产检查清单（Production Readiness Checklist）"
-    1. 数据库迁移通过独立 Alembic Job 完成，应用代码里无 `create_all()`；
-    2. 所有外部 HTTP 与数据库调用均配置了明确超时（Connect + Read Timeout），无无限挂起风险；
-    3. `async def` 路由中零同步阻塞调用，同步库已放在 `def` 路由或独立队列；
-    4. `/healthz` 与 `/readyz` 已分离；错误响应统一 RFC 9457 且严禁泄露 Traceback；
-    5. 多 Worker 连接池总和已核对小于数据库 `max_connections`；`--forwarded-allow-ips` 严格限定内网代理网段；
-    6. 容器镜像内配置 `exec uvicorn ...` 作为 PID 1，确保 `SIGTERM` 信号直接送达 Uvicorn 而非被外层 Shell 吞掉！
+容器镜像的启动命令应使用 `exec` 形式（如 Dockerfile `CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]` 或启动脚本末尾 `exec uvicorn ...`），保证 Uvicorn 作为 PID 1 直接收到 `SIGTERM`，而不是被外层 Shell 吞掉信号。
 
----
+### 上线前核对要点
 
-## 练习与实战
+1. 表结构变更通过独立 Alembic 迁移任务执行，应用代码不含 `create_all()`；
+2. 所有下游 HTTP 请求和数据库操作均设置了明确的连接超时与读取超时；
+3. `async def` 路由中不含同步阻塞调用，同步库放在 `def` 路由或独立后台队列；
+4. `/healthz` 与 `/readyz` 已分离，异常响应统一为 RFC 9457 且不向客户端暴露堆栈；
+5. 全集群总连接池上限低于数据库 `max_connections`，`--forwarded-allow-ips` 仅覆盖受信任代理网段；
+6. 容器内以 PID 1 直接运行 Uvicorn，实测过 `SIGTERM` 排水退出路径。
 
-### 练习 1：在 `sqlite3` 上实现支持防重幂等的订单创建 Service 事务
+## 习题 { #_4 }
 
-在真实下单接口中，必须将“写入订单表”与“记录 `Idempotency-Key` 幂等结果表”放在**同一个数据库事务**里——这样既不会出现“订单落库了但幂等键没记上”，也不会出现“幂等键记上了但订单回滚了”。请使用标准库 `sqlite3` 建两张表 `orders` 与 `idempotency_keys`，实现 `OrderService.create_order(idempotency_key, sku, amount_cents)`，验证：
+??? question "习题 1：在 `sqlite3` 上实现带防重幂等的单事务订单服务"
 
-1. 首次调用创建订单并返回 `(201, order_dict)`；
-2. 相同 `idempotency_key` 与相同参数重试时，直接从幂等表返回相同订单结果且 `orders` 表总行数仍为 `1`；
-3. 相同 `idempotency_key` 但参数不一致时抛出 `ValueError`（对应 HTTP `422`）。
+    下单接口需要把“写入 `orders` 表”和“写入 `idempotency_keys` 幂等表”放进同一个数据库事务，避免订单写入成功但幂等记录丢失。请使用标准库 `sqlite3` 实现 `OrderService.create_order(idempotency_key, sku, amount_cents)`：
 
-??? success "点击查看答案与解析"
-    **核心思路**：借助关系型数据库的 `PRIMARY KEY` 唯一约束与 ACID 单事务语义，在同一个事务里先查幂等表，未命中则插入订单并插入幂等记录后一并 `commit()`，天然解决“业务表与幂等表不一致”的分布式难题。
+    1. 首次调用插入订单并持久化请求指纹与响应 JSON，返回 `(201, order_dict)`；
+    2. 相同 `idempotency_key` 与相同参数重试时，直接返回缓存的订单结果且 `orders` 表行数保持为 `1`；
+    3. 相同 `idempotency_key` 但参数不同时抛出 `ValueError`（接口层映射为 `422` 或 `409`）。
 
-    ```python
-    import hashlib
-    import json
-    import sqlite3
+    ??? note "参考解答"
 
+        利用主键唯一约束与单事务原子提交，在同一个事务里先查幂等表，未命中再写入业务表和幂等表并统一 `commit()`：
 
-    class OrderService:
-        def __init__(self, conn: sqlite3.Connection) -> None:
-            self._conn = conn
-
-        @staticmethod
-        def _hash_payload(sku: str, amount_cents: int) -> str:
-            raw = json.dumps({"sku": sku, "amount_cents": amount_cents}, sort_keys=True).encode()
-            return hashlib.sha256(raw).hexdigest()
-
-        def create_order(
-            self,
-            *,
-            idempotency_key: str,
-            sku: str,
-            amount_cents: int,
-        ) -> tuple[int, dict[str, object]]:
-            fp = self._hash_payload(sku, amount_cents)
-            try:
-                row = self._conn.execute(
-                    "SELECT fingerprint, response_json FROM idempotency_keys WHERE idem_key = ?",
-                    (idempotency_key,),
-                ).fetchone()
-                if row is not None:
-                    saved_fp, saved_json = row
-                    if saved_fp != fp:
-                        raise ValueError("Idempotency-Key 已被用于不同的请求参数")
-                    return 201, json.loads(saved_json)
-
-                cursor = self._conn.execute(
-                    "INSERT INTO orders (sku, amount_cents) VALUES (?, ?)",
-                    (sku, amount_cents),
-                )
-                order_payload: dict[str, object] = {
-                    "order_id": cursor.lastrowid,
-                    "sku": sku,
-                    "amount_cents": amount_cents,
-                }
-                self._conn.execute(
-                    "INSERT INTO idempotency_keys (idem_key, fingerprint, response_json) VALUES (?, ?, ?)",
-                    (idempotency_key, fp, json.dumps(order_payload)),
-                )
-                self._conn.commit()
-                return 201, order_payload
-            except Exception:
-                self._conn.rollback()
-                raise
+        ```python
+        import hashlib
+        import json
+        import sqlite3
 
 
-    conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL, amount_cents INTEGER NOT NULL)")
-    conn.execute("CREATE TABLE idempotency_keys (idem_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, response_json TEXT NOT NULL)")
+        class OrderService:
+            def __init__(self, conn: sqlite3.Connection) -> None:
+                self._conn = conn
 
-    svc = OrderService(conn)
-    s1, o1 = svc.create_order(idempotency_key="k-001", sku="BOOK-3014", amount_cents=8900)
-    s2, o2 = svc.create_order(idempotency_key="k-001", sku="BOOK-3014", amount_cents=8900)
-    assert s1 == s2 == 201 and o1 == o2
-    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1
+            @staticmethod
+            def _hash_payload(sku: str, amount_cents: int) -> str:
+                raw = json.dumps(
+                    {"sku": sku, "amount_cents": amount_cents}, sort_keys=True
+                ).encode()
+                return hashlib.sha256(raw).hexdigest()
 
-    try:
-        svc.create_order(idempotency_key="k-001", sku="BOOK-3014", amount_cents=9900)
-    except ValueError as err:
-        print("同一事务幂等防重与参数篡改拦截验证通过:", err)
-    else:
-        raise AssertionError("预期应拒绝参数不一致的重用幂等键")
-    ```
+            def create_order(
+                self,
+                *,
+                idempotency_key: str,
+                sku: str,
+                amount_cents: int,
+            ) -> tuple[int, dict[str, object]]:
+                fp = self._hash_payload(sku, amount_cents)
+                try:
+                    row = self._conn.execute(
+                        "SELECT fingerprint, response_json FROM idempotency_keys "
+                        "WHERE idem_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if row is not None:
+                        saved_fp, saved_json = row
+                        if saved_fp != fp:
+                            raise ValueError("Idempotency-Key 已被用于不同的请求参数")
+                        return 201, json.loads(saved_json)
 
-### 练习 2：并发异步协程下验证 `contextvars` 日志上下文隔离
+                    cursor = self._conn.execute(
+                        "INSERT INTO orders (sku, amount_cents) VALUES (?, ?)",
+                        (sku, amount_cents),
+                    )
+                    order_payload: dict[str, object] = {
+                        "order_id": cursor.lastrowid,
+                        "sku": sku,
+                        "amount_cents": amount_cents,
+                    }
+                    self._conn.execute(
+                        "INSERT INTO idempotency_keys "
+                        "(idem_key, fingerprint, response_json) VALUES (?, ?, ?)",
+                        (idempotency_key, fp, json.dumps(order_payload)),
+                    )
+                    self._conn.commit()
+                    return 201, order_payload
+                except Exception:
+                    self._conn.rollback()
+                    raise
 
-在异步 Web 服务中，多个并发请求交替在同一个事件循环线程里运行。如果把 `request_id` 错存在全局变量或 `threading.local()` 里，并发协程就会互相覆盖导致日志彻底串号！请用标准库 `asyncio` + `contextvars.ContextVar` 编写一个并发验证程序，同时启动 5 个模拟请求协程，每个协程设置自己的 `request_id` 并在 `await asyncio.sleep(...)` 交出控制权后记录日志，断言每条日志携带的 `request_id` 与发起协程 100% 一致，绝不串号。
 
-??? success "点击查看答案与解析"
-    **核心思路**：`asyncio.create_task()` 会自动拷贝当前 `contextvars.Context`，每个 Task 拥有相互隔离的上下文副本；无论 `await` 切换多少次，读取 `request_id_var.get()` 始终精确返回当前请求所属的 ID。
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE orders ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "sku TEXT NOT NULL, amount_cents INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE idempotency_keys ("
+            "idem_key TEXT PRIMARY KEY, "
+            "fingerprint TEXT NOT NULL, response_json TEXT NOT NULL)"
+        )
 
-    ```python
-    import asyncio
-    import contextvars
+        svc = OrderService(conn)
+        print("首次:", svc.create_order(idempotency_key="k-001", sku="BOOK-3014", amount_cents=8900))
+        print("重放:", svc.create_order(idempotency_key="k-001", sku="BOOK-3014", amount_cents=8900))
+        print("订单总数:", conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
 
-    request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
-
-
-    async def db_query_step(step_name: str, delay: float) -> tuple[str, str]:
-        await asyncio.sleep(delay)
-        return step_name, request_id_var.get()
-
-
-    async def handle_request(rid: str, delay: float) -> list[tuple[str, str]]:
-        token = request_id_var.set(rid)
         try:
-            r1 = await db_query_step("auth", delay)
-            r2 = await db_query_step("query_orders", delay / 2)
-            return [r1, r2]
-        finally:
-            request_id_var.reset(token)
+            svc.create_order(idempotency_key="k-001", sku="BOOK-3014", amount_cents=9900)
+        except ValueError as err:
+            print("参数冲突:", err)
+        ```
+
+        输出：
+
+        ```text
+        首次: (201, {'order_id': 1, 'sku': 'BOOK-3014', 'amount_cents': 8900})
+        重放: (201, {'order_id': 1, 'sku': 'BOOK-3014', 'amount_cents': 8900})
+        订单总数: 1
+        参数冲突: Idempotency-Key 已被用于不同的请求参数
+        ```
+
+??? question "习题 2：验证并发协程下 `contextvars` 日志上下文隔离"
+
+    异步 Web 服务中多个并发请求交替运行在同一个事件循环线程里。请使用 `asyncio` 与 `contextvars.ContextVar` 启动 5 个模拟请求任务，每个任务设置各自的 `request_id`，并经过两次不同时长的 `await asyncio.sleep(...)` 交错挂起恢复后读取 `request_id_var.get()`，打印结果验证是否发生串号。
+
+    ??? note "参考解答"
+
+        `asyncio.create_task()` 会复制当前上下文给新创建的 `Task`，因此各任务在任意 `await` 切换点都不会互相覆盖 `ContextVar`：
+
+        ```python
+        import asyncio
+        import contextvars
+
+        request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+            "request_id", default="-"
+        )
 
 
-    async def main() -> None:
-        # 5 个请求以不同耗时交错挂起和恢复，考验上下文隔离性
-        tasks = [
-            asyncio.create_task(handle_request(f"req_{i}", delay=(5 - i) * 0.01))
-            for i in range(5)
-        ]
-        results = await asyncio.gather(*tasks)
-        for i, trace in enumerate(results):
-            expected_rid = f"req_{i}"
-            assert all(recorded_rid == expected_rid for _, recorded_rid in trace), f"串号: {trace}"
-        print("5 路并发协程 contextvars 追踪 ID 零串号验证通过！")
+        async def db_step(step_name: str, delay: float) -> tuple[str, str]:
+            await asyncio.sleep(delay)
+            return step_name, request_id_var.get()
 
 
-    asyncio.run(main())
-    ```
-
-### 练习 3：设计并验证分离式的 `/healthz` 与 `/readyz` 探针逻辑（含优雅停机排水态）
-
-请编写一段 FastAPI 探针路由模块（包含全局状态 `AppReadinessState`：`shutting_down: bool` 与 `check_db()` 探测回调），要求：
-
-1. `GET /healthz` 始终快速返回 `200 {"status": "alive"}`，不受数据库短暂抖动影响；
-2. `GET /readyz` 在 `shutting_down=True` 或 `check_db()` 返回 `False` 时返回 `503 Service Unavailable`，并在响应体中指明具体原因（`"draining"` 或 `"database_unavailable"`）；仅当两者均健康时返回 `200 {"status": "ready"}`。
-
-??? success "点击查看答案与解析"
-    **核心思路**：将就绪判定条件拆分为“进程是否正在优雅下线（Draining）”与“关键依赖连通性”两项，且为数据库探活设置严格短超时（如 1 秒），保证探针本身绝不会长时间挂死。
-
-    ```python
-    import asyncio
-    from collections.abc import Awaitable, Callable
-    from dataclasses import dataclass
-    from fastapi import FastAPI, status
-    from fastapi.responses import JSONResponse
-
-
-    @dataclass
-    class ReadinessProbe:
-        check_db: Callable[[], Awaitable[bool]]
-        shutting_down: bool = False
-
-        async def evaluate(self) -> tuple[int, dict[str, str]]:
-            if self.shutting_down:
-                return status.HTTP_503_SERVICE_UNAVAILABLE, {
-                    "status": "not_ready",
-                    "reason": "draining",
-                }
+        async def handle_request(rid: str, delay: float) -> tuple[str, list[tuple[str, str]]]:
+            token = request_id_var.set(rid)
             try:
-                db_ok = await asyncio.wait_for(self.check_db(), timeout=1.0)
-            except TimeoutError:
-                db_ok = False
-            if not db_ok:
-                return status.HTTP_503_SERVICE_UNAVAILABLE, {
-                    "status": "not_ready",
-                    "reason": "database_unavailable",
-                }
-            return status.HTTP_200_OK, {"status": "ready"}
+                r1 = await db_step("auth", delay)
+                r2 = await db_step("query_orders", delay / 2)
+                return rid, [r1, r2]
+            finally:
+                request_id_var.reset(token)
 
 
-    async def ping_database() -> bool:
-        return True
+        async def main() -> None:
+            tasks = [
+                asyncio.create_task(handle_request(f"req_{i}", delay=(5 - i) * 0.01))
+                for i in range(5)
+            ]
+            for expected_rid, steps in await asyncio.gather(*tasks):
+                matched = all(seen == expected_rid for _, seen in steps)
+                print(expected_rid, "一致:", matched, steps)
 
 
-    probe = ReadinessProbe(check_db=ping_database)
-    app = FastAPI()
+        asyncio.run(main())
+        ```
+
+        输出：
+
+        ```text
+        req_0 一致: True [('auth', 'req_0'), ('query_orders', 'req_0')]
+        req_1 一致: True [('auth', 'req_1'), ('query_orders', 'req_1')]
+        req_2 一致: True [('auth', 'req_2'), ('query_orders', 'req_2')]
+        req_3 一致: True [('auth', 'req_3'), ('query_orders', 'req_3')]
+        req_4 一致: True [('auth', 'req_4'), ('query_orders', 'req_4')]
+        ```
+
+??? question "习题 3：实现分离式 `/healthz` 与 `/readyz` 探针（含停机排水态）"
+
+    编写一个 FastAPI 探针模块，使用 `ReadinessProbe` 封装 `shutting_down: bool` 状态与异步回调 `check_db()`：
+
+    1. `GET /healthz` 始终快速返回 `200 {"status": "alive"}`，不访问数据库；
+    2. `GET /readyz` 在 `shutting_down=True` 时返回 `503` 及原因 `"draining"`；在数据库探活失败或超过 1 秒超时时返回 `503` 及原因 `"database_unavailable"`；两者正常时返回 `200 {"status": "ready"}`。
+
+    ??? note "参考解答"
+
+        通过 `asyncio.wait_for(..., timeout=1.0)` 为数据库探活加上硬超时，防止探针自身被慢连接拖死：
+
+        ```python
+        import asyncio
+        from collections.abc import Awaitable, Callable
+        from dataclasses import dataclass
+
+        from fastapi import FastAPI, status
+        from fastapi.responses import JSONResponse
 
 
-    @app.get("/healthz")
-    async def liveness() -> dict[str, str]:
-        # 存活探针绝不检查外部依赖，防止数据库抖动引发集群级联重启
-        return {"status": "alive"}
+        @dataclass
+        class ReadinessProbe:
+            check_db: Callable[[], Awaitable[bool]]
+            shutting_down: bool = False
+
+            async def evaluate(self) -> tuple[int, dict[str, str]]:
+                if self.shutting_down:
+                    return status.HTTP_503_SERVICE_UNAVAILABLE, {
+                        "status": "not_ready",
+                        "reason": "draining",
+                    }
+                try:
+                    db_ok = await asyncio.wait_for(self.check_db(), timeout=1.0)
+                except TimeoutError:
+                    db_ok = False
+                if not db_ok:
+                    return status.HTTP_503_SERVICE_UNAVAILABLE, {
+                        "status": "not_ready",
+                        "reason": "database_unavailable",
+                    }
+                return status.HTTP_200_OK, {"status": "ready"}
 
 
-    @app.get("/readyz")
-    async def readiness() -> JSONResponse:
-        code, payload = await probe.evaluate()
-        return JSONResponse(status_code=code, content=payload)
-    ```
+        async def ping_database() -> bool:
+            return True
+
+
+        probe = ReadinessProbe(check_db=ping_database)
+        app = FastAPI()
+
+
+        @app.get("/healthz")
+        async def liveness() -> dict[str, str]:
+            # 存活探针不访问外部依赖，避免数据库抖动触发集群重启
+            return {"status": "alive"}
+
+
+        @app.get("/readyz")
+        async def readiness() -> JSONResponse:
+            code, payload = await probe.evaluate()
+            return JSONResponse(status_code=code, content=payload)
+        ```
+
+## 参考资料
+
+- [SQLAlchemy 2.0 官方文档：ORM 与 Core 总览](https://docs.sqlalchemy.org/en/20/)
+- [SQLAlchemy 2.0 官方文档：Asynchronous I/O (`asyncio`)](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html)
+- [Alembic 官方文档](https://alembic.sqlalchemy.org/en/latest/)
+- [Uvicorn 官方文档：Deployment（部署与代理头配置）](https://www.uvicorn.org/deployment/)
+- [Python 官方文档：`contextvars` — 上下文变量](https://docs.python.org/3/library/contextvars.html)
+- [Kubernetes 官方文档：Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)

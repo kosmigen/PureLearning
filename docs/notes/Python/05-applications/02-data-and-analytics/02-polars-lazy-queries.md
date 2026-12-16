@@ -1,66 +1,83 @@
-# Polars 表达式与惰性查询引擎
+# Polars 表达式与惰性查询
 
-当单机数据量从几十 MB 迈向几 GB 甚至数十 GB 时，传统 pandas 往往会撞上三堵高墙：**单线程受制于 GIL 只能跑满 1 个核**、**Eager 逐句执行产生大量中间拷贝引发内存 OOM**，以及**隐式行索引与历史对象列带来的额外开销**。
+本文介绍 Polars 的列式内存架构、表达式与计算上下文、窗口函数、惰性查询优化（`explain()`）、Hive 分区裁剪以及流式执行（Out-of-Core）。语法以 Python 3.12–3.14 为基准，第三方库示例基于 Polars 1.x（可通过 `uv add polars` 安装）。
 
-**Polars** 是用 **Rust** 编写、基于 **Apache Arrow** 列式内存模型构建的现代 DataFrame 引擎。它把数据库领域的**声明式表达式、逻辑查询优化器（列裁剪 / 谓词下推 / 公共子表达式消除）**与**多线程流式执行引擎**直接带进了 Python，使一台普通笔记本就能以极低内存秒级处理数千万行 Parquet 数据。
+## 从一次惰性查询看列裁剪与过滤
 
-```mermaid
-flowchart LR
-    Src["多文件 Parquet / Hive 分区\npl.scan_parquet(...)"] --> Plan["逻辑查询计划 (LazyFrame)\nfilter -> with_columns -> group_by"]
-    Plan --> Opt["查询优化器 (Query Optimizer)\n投影下推 / 谓词下推 / CSE / 切片下推"]
-    Opt --> Exec["Rust 多线程执行引擎\nArrow 列式 SIMD + 无 GIL 并行\n或 engine='streaming' 流式算子"]
-    Exec --> Out["物化结果\n.collect() -> DataFrame\n或 .sink_parquet() 直接落盘"]
+表达式描述列的变换规则，惰性查询把多步操作组合成逻辑计划，直到最终需要结果时才交给优化器重写并执行。下面先用内存表观察执行计划与输出：
+
+```python
+import polars as pl
+
+rows = pl.DataFrame(
+    {
+        "site": ["B", "A", "A", "B"],
+        "count": [8, 10, 5, -1],
+        "note": ["", "", "", "设备异常"],
+    }
+)
+query = (
+    rows.lazy()
+    .filter(pl.col("count") >= 0)
+    .group_by("site")
+    .agg(pl.col("count").sum().alias("total"))
+    .sort("site")
+)
+print(query.explain())
+print(query.collect().rows())
 ```
 
----
+末行输出：
 
-## 为什么现代单机数据处理转向 Polars？
+```text
+[('A', 15), ('B', 8)]
+```
 
-### 底座一：Apache Arrow 列式内存布局
+过滤条件 `count >= 0` 在分组求和之前生效，因此 `B` 的负值异常读数没有抵消正常值；`note` 列未出现在后续计算中，优化后的计划会跳过该列（计划节点文字随 Polars 版本略有差异）。内存表在 `.lazy()` 之前已经进入内存；把输入换成 `pl.scan_parquet("counts.parquet")` 即可在执行计划中观察磁盘层面的列裁剪与过滤下推。
 
-传统按行存储（Row-major）适合一次读取一整条记录，但数据分析查询（如“求华东区过去 30 天订单金额总和”）通常只关心 80 列中的 2～3 列。**Apache Arrow** 采用严格的**列式内存格式（Columnar In-Memory Format）**：
+## 什么时候值得用惰性查询 { #polars_1 }
 
-1. **同列值紧密连续排列**：CPU 缓存行（Cache Line）装入的每一个字节都是有用数据，配合 AVX2 / AVX-512 / NEON 等 SIMD 向量指令，单条 CPU 指令可同时对 4～16 个数值做过滤或累加；
-2. **独立空值位图（Validity Bitmap）**：空值用 1 bit/行 的紧凑位图单独表示，整型列不再因为一个 `null` 而升格为 `float64`；
-3. **跨引擎零拷贝互操作（Arrow C Data Interface）**：Polars、DuckDB、PyArrow、pandas（Arrow 后端）共享同一份内存规范，引擎之间传递千万行表只需交换内存指针，无需反序列化拷贝。
+### Apache Arrow 列式内存布局
 
-### 底座二：Rust 原生多线程与无隐式 `Index` 设计
+传统按行存储适合单条记录的整行读写，而分析查询通常只需从几十上百列中取出少数几列做过滤和聚合。Polars 原生基于 **Apache Arrow 列式内存格式**：
 
-- **彻底绕开 Python GIL**：Polars 的核心算子全部在 Rust 线程池（Rayon）中并行执行——过滤、哈希分组、排序、连接以及同一上下文里的多个表达式，默认自动打满全部 CPU 核心；
-- **抛弃隐式行 `Index`**：Polars 刻意没有 pandas 的 `Index` / `MultiIndex` 概念，每张表就是干净的关系集合。这不仅省掉了维护索引对齐的内存与算力，也让链式管道彻底告别 `reset_index()` 与莫名其妙的索引对齐错位。
+1. **同列数值紧密连续存放**：CPU 缓存行装入的几乎全部是有效列数据，配合 AVX2 / AVX-512 / NEON 等 SIMD 指令，单条指令可并行处理多个元素；
+2. **独立空值位图（Validity Bitmap）**：每行用 1 bit 单独标记是否缺失，整型列不会因为混入 `null` 而被静默升格为 `float64`；
+3. **跨引擎零拷贝互操作（Arrow C Data Interface）**：Polars、DuckDB、PyArrow 以及启用 Arrow 后端的 pandas 共享同一套内存规范，彼此交换大表只需传递指针而无需反序列化。
 
-| 维度 | pandas（2.x 经典用法） | Polars（1.x 现代用法） |
+### Rust 原生多线程与无隐式 `Index`
+
+- **绕开 Python GIL**：过滤、哈希分组、排序、连接以及同一上下文内的多个表达式全部在 Rust 线程池（Rayon）中并行执行，自动利用多核 CPU；
+- **不设隐式行 `Index`**：Polars 没有 pandas 的 `Index` / `MultiIndex` 概念，表就是纯粹的列集合，省去索引对齐开销和频繁的 `reset_index()`；
+- **明确区分 `null` 与 `NaN`**：`null` 表示任意数据类型的缺失值，`NaN` 仅表示 IEEE-754 浮点运算产生的非数字结果（如 `0.0 / 0.0`），两者处理函数独立（`fill_null` vs `fill_nan`）。
+
+| 维度 | pandas（2.x 常见用法） | Polars（1.x） |
 | :--- | :--- | :--- |
-| **底层实现** | C / Cython + NumPy（可选 Arrow 后端） | 纯 Rust + 原生 Apache Arrow 列式内存 |
-| **并行能力** | 大多数操作单线程（受 GIL 制约） | 原生多线程并行，自动利用全部 CPU 核心 |
-| **执行模式** | 仅 Eager（每一步立刻算完并分配内存） | **Eager + Lazy 惰性查询计划 + 流式执行** |
-| **查询优化** | 无全局优化器（依赖开发者手工调优顺序） | 自动投影下推、谓词下推、CSE、切片下推 |
-| **行索引模型** | 强依赖显式/隐式 `Index`、`MultiIndex` | **无 `Index`**（每行仅靠列值与位置标识） |
-| **缺失值语义** | `np.nan`、`None`、`pd.NA` 历史并存 | 严格区分 **`null`（缺失）** 与 **`NaN`（浮点非法值）** |
+| 底层实现 | C / Cython + NumPy（可选 Arrow 后端） | Rust + 原生 Apache Arrow 列式内存 |
+| 并行能力 | 大多数算子受 GIL 限制以单线程为主 | 原生多线程并行，自动利用全部核心 |
+| 执行模式 | Eager（每步立即求值并分配结果） | Eager + Lazy 惰性计划 + 流式执行 |
+| 查询优化 | 无全局查询优化器，依赖手工调整步骤顺序 | 自动投影下推、谓词下推、CSE、切片下推 |
+| 行索引模型 | 依赖 `Index` / `MultiIndex` 对齐 | 无 `Index`，仅按列值与行序操作 |
+| 缺失值语义 | `np.nan`、`None`、`pd.NA` 并存 | 严格区分 `null`（缺失）与 `NaN`（浮点非法值） |
 
----
+当流程包含多步过滤、宽表裁剪少数列或扫描多个 Parquet/CSV 文件时，使用惰性查询能让优化器看到全局边界并显著降低 I/O 与内存占用；若只是交互式检查一张小表并逐行确认中间值，直接 Eager 执行更直观。
 
-## Polars 表达式（Expression）核心哲学
+## 表达式在什么上下文里计算 { #polars-expression }
 
-在 Polars 里，**表达式（`pl.Expr`）** 不是具体的数据数组，而是一棵**可组合、可优化、延迟求值的计算描述树**——你可以把它理解为“针对列的一段纯函数配方”。只有当表达式被放入某个**执行上下文（Context）**时，Polars 才会编译并并行执行它。
+Polars 表达式本身只是抽象计算描述，必须放入**上下文（Context）**才会真正求值。绝大多数表格变换都收敛在四个上下文中：
 
-### 四大核心上下文（Contexts）
-
-Polars 的绝大部分数据变换都收敛到这 4 个清晰统一的上下文中：
-
-| 上下文 | 职责 | 行数变化 | 典型用途 |
+| 上下文 | 职责 | 行数变化 | 常见用途 |
 | :--- | :--- | :--- | :--- |
-| **`select(...)`** | 仅保留并计算指定的列/表达式 | 可不变或折叠为聚合标量 | 字段裁剪、派生报表视图 |
-| **`with_columns(...)`** | 保留原有所有列，新增或覆写指定列 | 保持原行数不变 | 特征工程、新增派生指标 |
-| **`filter(...)`** | 按布尔表达式筛选满足条件的行 | 减少或不变 | 条件过滤（可组合 `&`、`|`、`~`） |
-| **`group_by(...).agg(...)`** | 按分组键聚合并对每组并行求值 | 折叠为分组数量 | 多维统计、组内列表收集与排序 |
+| `select(...)` | 只保留并计算指定的列与表达式 | 不变，或折叠为聚合标量 | 字段裁剪、派生汇总视图 |
+| `with_columns(...)` | 保留原有所有列，新增或替换指定列 | 保持原行数不变 | 特征衍生、清洗覆盖列 |
+| `filter(...)` | 按布尔表达式保留满足条件的行 | 减少或不变 | 多条件过滤（`&`、`|`、`~`） |
+| `group_by(...).agg(...)` | 按分组键聚合，每组并行求值 | 折叠为分组数量 | 多维汇总、组内列表收集与排序 |
 
-!!! tip "同一上下文内的表达式自动并行！"
-    把 5 个派生列放进**一次** `.with_columns([expr1, expr2, expr3, expr4, expr5])` 中，Rust 引擎会并行同时计算它们；如果写成 5 次串联的 `.with_columns(expr1).with_columns(expr2)...`，不仅丧失部分并行机会，还会增加不必要的阶段屏障（注：若 `expr2` 依赖刚创建的 `expr1`，才必须拆分到下一个 `.with_columns()`）。
+把多个彼此独立的派生列放进**同一次** `.with_columns(...)` 或 `.select(...)` 调用中，Rust 引擎会并行计算它们；拆成多次串联调用会增加阶段同步屏障。只有当后面的表达式依赖前面刚生成的新列时，才需要拆分成下一次 `.with_columns(...)`。
 
-### 表达式组合、多列批量变换与命名规范
+### 多列选择、命名空间与条件分支
 
-Polars 支持在单个表达式里同时选中多列（通过列名列表、正则或 `polars.selectors`），再通过 `.name` 命名空间批量改名：
+Polars 支持在单个表达式中同时匹配多列（列名列表、正则或 `polars.selectors`），并通过 `.name` 命名空间批量改名，用 `pl.when().then().otherwise()` 表达向量化分支：
 
 ```python
 import polars as pl
@@ -77,12 +94,11 @@ df = pl.DataFrame(
 
 fx_rate = 7.2
 
-# 1. 多列批量变换 + .name.suffix() / .name.replace()
-# 2. pl.when().then().otherwise() 向量化条件分支
-# 3. cs.numeric() 选择器按类型批量处理列
 result = df.with_columns(
     (pl.col("price_cny", "cost_cny") / pl.lit(fx_rate)).round(2).name.suffix("_usd"),
-    margin_pct=((pl.col("price_cny") - pl.col("cost_cny")) / pl.col("price_cny") * 100.0),
+    margin_pct=(
+        (pl.col("price_cny") - pl.col("cost_cny")) / pl.col("price_cny") * 100.0
+    ),
     tier=pl.when(pl.col("price_cny") >= 150.0)
     .then(pl.lit("high"))
     .when(pl.col("price_cny") >= 100.0)
@@ -91,11 +107,12 @@ result = df.with_columns(
 ).with_columns(
     cs.ends_with("_usd").fill_null(0.0)
 )
+print(result)
 ```
 
-### 窗口表达式 `.over(...)`：媲美 SQL 窗口函数
+### 窗口表达式 `.over(...)`
 
-在 pandas 中，计算“组内排名”、“占本组总额比例”或“组内按时间排序的累计和”常常要在 `.transform()`、`.rank()` 和手工排序之间反复横跳。在 Polars 里，**任何表达式加上 `.over("group_col")` 就立刻升级为窗口表达式**，保留原表所有行，并在底层按分组多线程并行计算！
+任意 Polars 表达式末尾接上 `.over("group_col")` 即可变为窗口表达式：保留原表所有行，在每个分组内部并行求值，省去 `group_by` 后再 `join` 回原表的开销。涉及顺序敏感的累计计算时，通过 `order_by` 显式指定组内排序键：
 
 ```python
 import polars as pl
@@ -109,32 +126,36 @@ sales = pl.DataFrame(
 )
 
 enriched = sales.with_columns(
-    # 1. 组内总额与占比（保留 5 行）
     region_total=pl.col("amount").sum().over("region"),
     share_in_region=pl.col("amount") / pl.col("amount").sum().over("region"),
-    # 2. 组内降序排名（dense 排名无跳号）
     rank_in_region=pl.col("amount").rank(method="dense", descending=True).over("region"),
-    # 3. 组内按 day 排序后的累计求和（order_by 确保时序确定性）
     cum_amount=pl.col("amount").cum_sum().over("region", order_by="day"),
 )
+print(enriched)
 ```
 
-### 性能铁律：避免 `map_elements`（Python UDF 回调）
+### 避免 `map_elements`（Python 逐元素回调）
 
-新手从 pandas 迁移到 Polars 时最常犯的性能杀手错误，就是习惯性调用 `.map_elements(lambda x: ...)`（相当于旧版的 `apply`）：
+从 pandas 迁入 Polars 时常见的性能退化，是用 `.map_elements(lambda x: ...)` 替代原生表达式：
 
-- **为什么它会毁掉性能？** `map_elements` 必须把 Arrow 列式缓冲区的每个值逐个拆箱成 Python 对象、抢占 GIL、在单线程 Python 解释器里调用你的回调函数，再把结果逐个装箱回 Arrow 内存——速度瞬间退化 **20x ~ 200x**，并且**彻底阻断查询优化器的表达式分析**！
-- **正确做法**：99% 的业务变换都能用 Polars 原生命名空间拼出来——字符串用 `.str.*`、日期时间用 `.dt.*`、列表用 `.list.*`、结构体用 `.struct.*`、条件分支用 `pl.when().then().otherwise()`。只有在确实需要调用外部专用 Python 库且别无选择时，才退而使用 `map_batches`（按整块 Arrow/NumPy 批处理）或编写 Rust 插件。
+- `map_elements` 需要对每一行切回 Python 解释器并争抢 GIL，吞吐量可能下降一到两个数量级；
+- 优化器无法分析 Python 回调内部读写了哪些状态，会阻断下推优化。
+
+字符串处理优先用 `.str`，日期时间用 `.dt`，列表用 `.list`，结构体用 `.struct`，条件判断用 `pl.when().then().otherwise()`。确实必须调用外部库（如分词器或特殊解析器）时，优先评估按批次操作的 `map_batches`，并放在过滤和列裁剪之后执行。
 
 ```python
 import polars as pl
 
 df = pl.DataFrame({"raw_code": ["  ab-102 ", "cd-009", None]})
 
-# 反模式（慢且单线程）：
-# df.select(pl.col("raw_code").map_elements(lambda s: s.strip().upper().split("-")[0], return_dtype=pl.String))
+# 反模式（逐行回调 Python，单线程且需要自行处理 None）：
+# df.select(
+#     pl.col("raw_code").map_elements(
+#         lambda s: s.strip().upper().split("-")[0], return_dtype=pl.String
+#     )
+# )
 
-# 正解（全向量化 + Rust 多线程 + 自动安全处理 null）：
+# 原生表达式：Rust 多线程向量化执行，自动传播并安全填充 null
 clean = df.select(
     prefix=(
         pl.col("raw_code")
@@ -145,48 +166,37 @@ clean = df.select(
         .fill_null("UNKNOWN")
     )
 )
+print(clean["prefix"].to_list())  # ['AB', 'CD', 'UNKNOWN']
 ```
 
----
+## 立即执行和延后执行 { #eagerdataframevs-lazylazyframe }
 
-## Eager（`DataFrame`）vs Lazy（`LazyFrame`）惰性执行架构
+Polars 提供两套对应的对象与入口：
 
-Polars 同时提供两套 API：
+- **Eager 模式（`pl.read_parquet` → `DataFrame`）**：每调用一次方法就立刻读取或分配中间结果。如果文件有 80 列，先 `read_parquet` 再 `.select(...)` 只取 3 列，另外 77 列的磁盘读取与解压开销早已发生；
+- **Lazy 模式（`pl.scan_parquet` / `df.lazy()` → `LazyFrame`）**：`.filter()`、`.with_columns()`、`.join()`、`.group_by()` 都不触碰数据，只构建逻辑查询计划；直到调用 `.collect()` 物化结果或 `.sink_parquet()` 流式写盘时，查询优化器才统一改写并执行计划。
 
-- **Eager 模式（`pl.read_parquet` → `DataFrame`）**：像 pandas 一样，你写一行 `.filter(...)`，它就立刻把整张大表全量读进内存并生成中间表，再写 `.select(...)` 丢掉不需要的 78 列——**磁盘 I/O 与峰值内存早已浪费掉了**；
-- **Lazy 模式（`pl.scan_parquet` / `.lazy()` → `LazyFrame`）**：所有的 `.filter()`、`.with_columns()`、`.join()`、`.group_by()` 都**不读取任何数据、不执行任何计算**，只是向逻辑查询计划（Logical Plan）里追加节点；直到最后一步调用 **`.collect()`**（物化为内存 `DataFrame`）或 **`.sink_parquet()`**（直接流式写盘）时，查询优化器才全局重写计划并一次性高效执行！
+> 编写数据处理脚本时，建议默认从 Lazy 入口起手：读文件优先用 `pl.scan_parquet`、`pl.scan_csv`、`pl.scan_ndjson`；手里已有内存 `DataFrame` 时，多步复杂转换前先 `.lazy()`，只在流程末端执行一次 `.collect()` 或 `.sink_*()`。过早调用 `.collect()` 再重新 `.lazy()` 会切断优化范围。
 
-!!! tip "Polars 工程黄金准则"
-    **默认总是从 Lazy 入口开始！**
-    - 读文件永远优先用 `pl.scan_parquet(...)`、`pl.scan_csv(...)`、`pl.scan_ndjson(...)`，而不是 `pl.read_*`；
-    - 即使手里已有内存中的 `DataFrame`，多步复杂转换前也先调用 `.lazy()`，让优化器帮你合并裁剪，最后一步再 `.collect()`。
+## 阅读查询计划 { #explain }
 
----
+运行大型查询前，调用 `lf.explain()` 可以查看优化后的逻辑执行计划，调用 `lf.explain(optimized=False)` 可对照优化前的原始计划（Notebook 中还可用 `lf.show_graph()` 渲染 DAG）。
 
-## 查询优化器揭秘：读懂 `.explain()`
+Polars 优化器的四类常见重写规则：
 
-把一段惰性查询交给优化器前后，Polars 到底偷偷帮你做了哪些价值千金的加速？调用 **`lf.explain()`** 就能直接看到优化后的逻辑执行计划（调用 `lf.explain(optimized=False)` 可对比优化前的原始计划；在 Notebook 中还可以用 `lf.show_graph()` 渲染可视化 DAG）。
-
-四大核心优化规则：
-
-1. **投影下推（Projection Pushdown / 列裁剪）**：
-   假设 Parquet 文件有 80 列、体积 10 GB，但你的最终查询只用到了 `region`、`ts`、`amount` 这 3 列。优化器会把所需列集合一路下推到最底层的 `Parquet SCAN` 算子，**磁盘上直接跳过其余 77 列的 I/O 与解压**（从 `80/80` 缩减为 `3/80`）！
-2. **谓词下推（Predicate Pushdown）**：
-   哪怕你把 `.filter(pl.col("ts") >= date(2026, 11, 1))` 写在了 `.with_columns(...)` 之后，只要过滤条件不依赖后面才算出的新列，优化器会自动把它**提前推到扫描阶段**，并利用 Parquet 文件中每个 **Row Group（行组）头部记录的 `min / max` 统计信息（Zone Maps）**，把整块不可能命中的 Row Group 乃至整个文件直接跳过！
-3. **公共子表达式消除（Common Subexpression Elimination, CSE）**：
-   如果在多个派生指标里重复写了相同的重计算子表达式（例如两次引用同一段复杂的聚合或字符串解析），优化器会只算一次并复用结果。
-4. **切片下推（Slice Pushdown）**：
-   像 `.head(100)` 这样的截取操作会被尽可能推近数据源，读够所需行数就提前停止扫描。
+1. **投影下推（Projection Pushdown / 列裁剪）**：把最终真正需要的列集合推到最底层的 `SCAN` 算子。面对 80 列的 Parquet 宽表，如果查询只依赖 4 列，扫描器直接跳过其余 76 列的磁盘读取与解压（计划中显示 `PROJECT 4/80 COLUMNS`）。
+2. **谓词下推（Predicate Pushdown）**：只要过滤条件不依赖后续派生列，即使 `.filter(...)` 写在 `.with_columns(...)` 之后，优化器也会将其推至扫描层。读取 Parquet 时还能结合每个 **Row Group（行组）** 的 `min / max` 统计信息（Zone Maps），跳过整块不可能命中的行组甚至整个文件。
+3. **公共子表达式消除（Common Subexpression Elimination, CSE）**：同一计划内多次复用相同子表达式时，自动合并为单次计算。
+4. **切片下推（Slice Pushdown）**：将 `.head(n)` 等截取操作尽量前移，满足所需行数即提前结束扫描。
 
 ```python
 from datetime import date
 import polars as pl
 
-# 典型生产级 Lazy 查询：先构建逻辑计划，不触碰磁盘
 lf = (
     pl.scan_parquet("data/orders/*.parquet")
     .with_columns(net_amount=pl.col("amount") - pl.col("discount"))
-    # 即便 filter 写在 with_columns 之后，针对原始列 order_date 的过滤依然会被下推！
+    # 虽然写在 with_columns 之后，针对原始列的过滤条件仍会下推至扫描层
     .filter(
         (pl.col("order_date") >= date(2026, 11, 1))
         & (pl.col("status") == "paid")
@@ -200,27 +210,23 @@ lf = (
     .sort("total_net", descending=True)
 )
 
-# 1. 上线或调试大查询前，先打印优化后的执行计划！
-# 重点检查最底部 Parquet SCAN 节点上的两行关键信息：
-#   PROJECT 4/80 COLUMNS   <-- 确认列裁剪生效，只读了 4 列！
-#   SELECTION: [...]       <-- 确认谓词下推到了磁盘扫描层！
+# 重点核查最底层 Parquet SCAN 节点：
+#   PROJECT 4/80 COLUMNS  -> 确认仅读取必要列
+#   SELECTION: [...]      -> 确认过滤条件下推生效
 print(lf.explain())
-
-# 2. 确认计划无误后再真正触发执行
 # report = lf.collect()
 ```
 
-!!! warning "什么操作会悄悄阻断优化下推？"
-    - 在过滤前插入了 **`map_elements`** 或不透明的自定义 Python 回调：优化器无法推断回调是否依赖其它列或是否有副作用，会直接截断投影/谓词下推；
-    - 过早调用 **`.collect()`** 把中间结果物化，再重新 `.lazy()`：人为把逻辑计划切成了两段，后段的列裁剪和过滤再也传不到最前面的磁盘扫描。
+有两类写法容易打断下推优化：
 
----
+- 在过滤或列选择之前插入不透明的 Python UDF（`map_elements` / `map_batches`），优化器无法证明回调依赖哪些列或是否改写过滤列，只能放弃下推；
+- 中途过早调用 `.collect()` 物化中间表，把完整逻辑计划截成两段，后半段的筛选与列裁剪无法传递到前半段的文件扫描。
 
-## 多文件 Hive 分区扫描与流式引擎（Out-of-Core）
+## 分区数据和大结果 { #hive-out-of-core }
 
-### Hive 分区目录扫描与分区裁剪
+### Hive 分区目录与分区裁剪
 
-生产数据湖中，大规模 Parquet 通常按时间或业务维度分目录存储为 **Hive 风格分区（Hive Partitioning）**：
+大规模 Parquet 数据常按时间或业务维度分目录组织为 **Hive 风格分区（Hive Partitioning）**：
 
 ```text
 data/events/
@@ -233,21 +239,19 @@ data/events/
 │       └── part-001.parquet
 ```
 
-使用 `pl.scan_parquet("data/events/**/*.parquet", hive_partitioning=True)` 时，Polars 会自动把目录路径中的 `year` 和 `month` 识别为虚拟列；当你加上 `.filter((pl.col("year") == 2026) & (pl.col("month") == 11))`，引擎会触发**分区裁剪（Partition Pruning）**——连 `month=10` 目录下的文件元信息都根本不会打开！
+调用 `pl.scan_parquet("data/events/**/*.parquet", hive_partitioning=True)` 时，Polars 会把路径里的 `year` 和 `month` 自动识别为分区列。配合 `.filter((pl.col("year") == 2026) & (pl.col("month") == 11))` 即可触发**分区裁剪（Partition Pruning）**——不匹配的目录连文件尾部的元数据都不会打开。
 
-### 流式引擎处理大于物理 RAM 的超大规模数据
+### 流式引擎（Streaming Engine）与大结果写盘
 
-即便经过列裁剪与谓词下推，如果中间数据仍有 30 GB，而你的机器只有 16 GB 内存怎么办？
+即使经过分区裁剪、列裁剪和谓词下推，某些任务要处理的数据仍可能大于单机物理内存（Out-of-Core）。Polars 1.x 提供**流式执行引擎**，将数据切分为小批次（Chunks）在算子流水线中逐批流过，从而显著压低峰值内存：
 
-Polars 1.x 内置了全新的 **流式执行引擎（Streaming Engine）**，将数据切成小批次（Chunks）在流水线中流过各个算子，**无需把整张大表同时装进物理内存**（Out-of-Core）：
-
-- **物化较小的聚合结果到内存**：调用 **`.collect(engine="streaming")`**（注意：现代 Polars 1.x 使用 `engine="streaming"` 替代旧版已废弃的 `streaming=True` 参数）；
-- **大表 ETL 直接清洗写盘（结果依然很大时）**：直接调用 **`.sink_parquet("out.parquet")`**（或 `.sink_ipc(...)` / `.sink_csv(...)`），全程流式读、流式算、流式写盘，峰值内存常年稳定在几百 MB！
+- **输入很大、但最终聚合结果较小**：调用 `.collect(engine="streaming")`（Polars 1.x 使用 `engine="streaming"` 取代旧版已弃用的 `streaming=True`）；
+- **输入和输出都很大（ETL 清洗转换）**：直接调用 `.sink_parquet("out.parquet", compression="zstd")`（或 `.sink_ipc` / `.sink_csv`），边读、边算、边写盘，不把整张结果表装入内存。
 
 ```python
 import polars as pl
 
-# 场景 1：扫描数十 GB Hive 分区事件日志，聚合为几十行的汇总表 -> 流式 collect
+# 场景 1：扫描大量分区日志，聚合成小汇总表 -> 流式 collect
 summary_lf = (
     pl.scan_parquet("data/events/**/*.parquet", hive_partitioning=True)
     .filter((pl.col("year") == 2026) & (pl.col("month") == 11))
@@ -258,12 +262,10 @@ summary_lf = (
         gmv=pl.col("amount_usd").sum(),
     )
 )
-
-# 确认流式计划（查看算子是否进入 streaming 流水线）
 print(summary_lf.explain(engine="streaming"))
 # summary_df = summary_lf.collect(engine="streaming")
 
-# 场景 2：清洗过滤 50 GB 原始日志并直接输出为压缩 Parquet -> 全程不将全表拉入内存
+# 场景 2：过滤海量原始日志并直接输出压缩 Parquet -> 流式写盘
 etl_lf = (
     pl.scan_parquet("data/raw_logs/**/*.parquet")
     .filter(pl.col("status_code") >= 400)
@@ -272,204 +274,217 @@ etl_lf = (
 # etl_lf.sink_parquet("data/error_logs_2026_11.parquet", compression="zstd")
 ```
 
-!!! note "流式引擎的算子边界"
-    大多数高频算子（过滤、投影、流式分组聚合、连接、外部归并排序等）均已支持流式执行，但极少数需要全局随机访问或自定义 Python UDF 的操作可能会回退到内存引擎。处理超大数据前，养成先运行 `lf.explain(engine="streaming")` 核查计划的习惯。
+高频算子（过滤、投影、流式分组聚合、连接、外部归并排序等）均已支持流式执行，但少数需要全局随机访问或包含 Python UDF 的算子仍可能回退到内存引擎。处理超大数据集前，建议先通过 `lf.explain(engine="streaming")` 确认计划是否按预期进入流式路径。
 
----
+## 习题 { #_2 }
 
-## 练习与实战
+??? question "习题 1：改写 Eager + `map_elements` + `join` 为纯惰性表达式流水线"
 
-### 练习 1：消除 `map_elements` 与多余 `join`，改写为纯 Polars 表达式流水线
-
-下面是一段低效的 Polars Eager 代码，既把全表立即读入了内存，又滥用了 `map_elements` 和二次 `join`。请用 **LazyFrame + 原生表达式 + `.over()` 窗口函数** 彻底重写它，使其全程无 Python 回调且触发列裁剪与谓词下推：
-
-```python
-# 低效写法（反模式）
-import polars as pl
-
-
-def slow_pipeline(path: str) -> pl.DataFrame:
-    df = pl.read_parquet(path)
-    df = df.filter(pl.col("amount") > 0)
-    df = df.with_columns(
-        domain=pl.col("email").map_elements(
-            lambda s: s.split("@")[-1].lower(), return_dtype=pl.String
-        )
-    )
-    totals = df.group_by("domain").agg(domain_total=pl.col("amount").sum())
-    df = df.join(totals, on="domain", how="left")
-    return df.select(
-        "order_id",
-        "domain",
-        "amount",
-        (pl.col("amount") / pl.col("domain_total")).alias("domain_share"),
-    )
-```
-
-??? success "点击查看答案与解析"
-
-    **改进要点**：
-    1. 将 `pl.read_parquet(path)` 替换为 **`pl.scan_parquet(path)`**，进入 Lazy 计划自动只读 `order_id`、`email`、`amount` 三列，并下推 `amount > 0` 过滤条件；
-    2. 用原生向量化字符串表达式 `.str.split("@").list.last().str.to_lowercase()` 替换 `map_elements`，重获 Rust 多线程加速；
-    3. 用 **`.over("domain")`** 窗口表达式直接计算组内总和与占比，省去一次 `group_by` + `join`；
-    4. 末尾使用 `.collect(engine="streaming")`（或直接返回 `LazyFrame` 交给上游决定物化还是 `.sink_parquet()`）。
+    下面函数存在全量读盘、使用 `map_elements` 逐行回调以及冗余 `group_by` + `join` 三处问题。请改写为基于 `LazyFrame`、原生表达式、`.over()` 窗口函数和流式执行引擎的实现：
 
     ```python
     import polars as pl
 
 
-    def fast_pipeline(path: str) -> pl.DataFrame:
-        return (
-            pl.scan_parquet(path)
-            .filter(pl.col("amount") > 0)
-            .with_columns(
-                domain=(
-                    pl.col("email")
-                    .str.split("@")
-                    .list.last()
-                    .str.to_lowercase()
-                )
+    def slow_pipeline(path: str) -> pl.DataFrame:
+        df = pl.read_parquet(path)
+        df = df.filter(pl.col("amount") > 0)
+        df = df.with_columns(
+            domain=pl.col("email").map_elements(
+                lambda s: s.split("@")[-1].lower(), return_dtype=pl.String
             )
-            .select(
-                "order_id",
-                "domain",
-                "amount",
-                (pl.col("amount") / pl.col("amount").sum().over("domain")).alias(
-                    "domain_share"
-                ),
-            )
-            .collect(engine="streaming")
+        )
+        totals = df.group_by("domain").agg(domain_total=pl.col("amount").sum())
+        df = df.join(totals, on="domain", how="left")
+        return df.select(
+            "order_id",
+            "domain",
+            "amount",
+            (pl.col("amount") / pl.col("domain_total")).alias("domain_share"),
         )
     ```
 
-### 练习 2：读懂执行计划，诊断为何优化器没能跳过 90% 的数据
+    ??? note "参考解答"
 
-假设某团队扫描 120 列、总大小 40 GB 的 Parquet 日志文件，执行计划如下片段所示：
+        改写要点：
 
-```text
-FILTER [(col("country")) == (String(CN))]
-FROM
-  PYTHON UDF / MAP_BATCHES
-    Parquet SCAN [data/events/*.parquet]
-    PROJECT */120 COLUMNS
-```
+        1. 用 `pl.scan_parquet(path)` 进入惰性计划，自动只读取 `order_id`、`email`、`amount` 三列并下推 `amount > 0`；
+        2. 用原生 `.str.split("@").list.last().str.to_lowercase()` 替换 `map_elements`，避免 Python 回调；
+        3. 用 `pl.col("amount").sum().over("domain")` 直接算同组总额占比，省去一次分组与连接；
+        4. 使用 `.collect(engine="streaming")`（若结果极大，也可直接返回 `LazyFrame` 由调用方调用 `.sink_parquet()`）。
 
-请分析：
-1. 从 `PROJECT */120 COLUMNS` 和 `FILTER` 所在的位置，可以断定发生了哪两个严重的性能退化？
-2. 根因是什么？如何调整逻辑顺序使磁盘读取量下降 95% 以上？
-
-??? success "点击查看答案与解析"
-
-    1. **两个严重性能退化**：
-       - **投影下推完全失效（`PROJECT */120 COLUMNS`）**：全部 120 列都被从磁盘解压并加载进了内存；
-       - **谓词下推被截断（`FILTER` 停留在 `PYTHON UDF` 之上）**：`country == "CN"` 过滤条件没能下推到 `Parquet SCAN`，导致非中国区的行也被全部读出并送进了昂贵的 Python UDF 回调里白算一通，最后才扔掉。
-    2. **根因与修复方案**：
-       - 根因是在过滤与列裁剪之前，调用了不透明的 `map_batches` / `map_elements`（或 `.pipe(...)` 里的不透明 Python 函数），优化器无法证明该 UDF 只用到了哪几列、也不会修改 `country` 列，出于正确性保底只能放弃下推。
-       - **修复步骤**：
-         1. 首先尽可能把 Python UDF 改写为 Polars 原生表达式；
-         2. 若确实必须保留局部 UDF，务必**先 `.filter(...)` 过滤原始列，再 `.select(...)` 显式裁剪出必需的少量列**，最后才在最小数据子集上调用 UDF，并再次运行 `.explain()` 确认底部变为 `PROJECT k/120 COLUMNS` 且 `SELECTION` 下推成功。
-
-### 练习 3：手写迷你列式扫描与 Row Group 下推模拟器（纯 Python 可运行）
-
-为了直觉化掌握 Polars / Parquet 的**投影下推（列裁剪）**与**谓词下推（基于 Row Group `min`/`max` 统计跳过整块数据）**，请用纯标准库 Python 实现一个 `scan_columnar_table(row_groups, needed_cols, min_ts)`：
-- 每个 Row Group 包含 `meta`（每列的 `min`/`max` 统计）和按列存放的 `columns` 字典；
-- 扫描器只读取满足 `meta["ts"]["max"] >= min_ts` 的 Row Group，且只触碰 `needed_cols` 里的列（记录实际读取的列单元总数 `cells_read`）；
-- 用断言验证：对比全表无优化扫描，启用下推后实际读取的数据量大幅减少且查询结果完全一致。
-
-??? success "点击查看答案与解析"
-
-    真实的 Parquet 文件正是将大表横向切成多个 Row Group，每个 Row Group 内部按列独立压缩存储，并在文件尾（Footer）保存每个列块的 `min` / `max` 统计值（Zone Maps）。下面的纯 Python 模拟器完整再现了列裁剪与行组跳过机制：
-
-    ```python
-    from dataclasses import dataclass
-    from typing import Any
+        ```python
+        import polars as pl
 
 
-    @dataclass(frozen=True)
-    class RowGroup:
-        rg_id: int
-        stats: dict[str, tuple[Any, Any]]  # col -> (min_val, max_val)
-        columns: dict[str, list[Any]]      # 列式存储：每列独立数组
+        def fast_pipeline(path: str) -> pl.DataFrame:
+            return (
+                pl.scan_parquet(path)
+                .filter(pl.col("amount") > 0)
+                .with_columns(
+                    domain=(
+                        pl.col("email")
+                        .str.split("@")
+                        .list.last()
+                        .str.to_lowercase()
+                    )
+                )
+                .select(
+                    "order_id",
+                    "domain",
+                    "amount",
+                    (pl.col("amount") / pl.col("amount").sum().over("domain")).alias(
+                        "domain_share"
+                    ),
+                )
+                .collect(engine="streaming")
+            )
+        ```
 
+??? question "习题 2：通过 `explain()` 诊断下推优化失效"
 
-    def build_sample_parquet() -> list[RowGroup]:
-        # 构造 3 个按时间递增的 Row Group，每个包含 5 列（模拟宽表）
-        groups: list[RowGroup] = []
-        raw_specs = [
-            (0, [10, 11, 12], [100.0, 200.0, 150.0]),
-            (1, [20, 21, 22], [300.0, 400.0, 500.0]),
-            (2, [30, 31, 32], [600.0, 700.0, 800.0]),
-        ]
-        for rg_id, ts_col, amt_col in raw_specs:
-            n = len(ts_col)
-            cols = {
-                "ts": ts_col,
-                "amount": amt_col,
-                "unused_a": [f"a{i}" for i in range(n)],
-                "unused_b": [f"b{i}" for i in range(n)],
-                "unused_c": [f"c{i}" for i in range(n)],
-            }
-            stats = {"ts": (min(ts_col), max(ts_col)), "amount": (min(amt_col), max(amt_col))}
-            groups.append(RowGroup(rg_id=rg_id, stats=stats, columns=cols))
-        return groups
+    扫描 120 列、总计 40 GB 的 Parquet 日志时，`lf.explain()` 输出如下片段：
 
-
-    def naive_full_scan(row_groups: list[RowGroup], min_ts: int) -> tuple[float, int]:
-        """无下推：读取所有 Row Group 的所有列，最后再过滤求 amount 总和。"""
-        cells_read = 0
-        total = 0.0
-        for rg in row_groups:
-            n = len(rg.columns["ts"])
-            # 模拟全量加载所有列
-            loaded = {}
-            for col_name, col_vals in rg.columns.items():
-                cells_read += len(col_vals)
-                loaded[col_name] = col_vals
-            for i in range(n):
-                if loaded["ts"][i] >= min_ts:
-                    total += loaded["amount"][i]
-        return total, cells_read
-
-
-    def optimized_pushdown_scan(
-        row_groups: list[RowGroup],
-        needed_cols: tuple[str, ...],
-        min_ts: int,
-    ) -> tuple[float, int, list[int]]:
-        """启用谓词下推（Zone Map 跳块）+ 投影下推（列裁剪）。"""
-        cells_read = 0
-        total = 0.0
-        scanned_rg_ids: list[int] = []
-
-        for rg in row_groups:
-            _, ts_max = rg.stats["ts"]
-            # 1. 谓词下推：整块最大时间戳都小于阈值 -> 直接跳过该 Row Group！
-            if ts_max < min_ts:
-                continue
-
-            scanned_rg_ids.append(rg.rg_id)
-            # 2. 投影下推：仅解码 needed_cols 中列出的列，完全不碰 unused_* 列！
-            projected = {}
-            for col_name in needed_cols:
-                vals = rg.columns[col_name]
-                cells_read += len(vals)
-                projected[col_name] = vals
-
-            for ts_val, amt_val in zip(projected["ts"], projected["amount"], strict=True):
-                if ts_val >= min_ts:
-                    total += amt_val
-
-        return total, cells_read, scanned_rg_ids
-
-
-    table = build_sample_parquet()
-    naive_sum, naive_cells = naive_full_scan(table, min_ts=25)
-    opt_sum, opt_cells, scanned_rgs = optimized_pushdown_scan(
-        table, needed_cols=("ts", "amount"), min_ts=25
-    )
-
-    # 结果完全一致，但跳过了 RG 0 和 RG 1，且只读了 2/5 列：45 格骤降至 6 格（减少 86.7%）！
-    assert naive_sum == opt_sum == 2100.0
-    assert scanned_rgs == [2]
-    assert naive_cells == 45 and opt_cells == 6
+    ```text
+    FILTER [(col("country")) == (String(CN))]
+    FROM
+      PYTHON UDF / MAP_BATCHES
+        Parquet SCAN [data/events/*.parquet]
+        PROJECT */120 COLUMNS
     ```
+
+    请回答：
+
+    1. 这段计划暴露了哪两个性能退化？
+    2. 造成退化的原因是什么？应如何调整代码并验证修复效果？
+
+    ??? note "参考解答"
+
+        1. **两个性能退化**：
+           - `PROJECT */120 COLUMNS`：投影下推失效，全部 120 列都被从磁盘读取并解压；
+           - `FILTER` 停留在 `PYTHON UDF / MAP_BATCHES` 之上：谓词下推被截断，所有非 `CN` 地区的数据也被全量送进 Python UDF 计算后再被丢弃。
+        2. **原因与修复**：
+           - 原因是在过滤和列裁剪之前调用了不透明的 Python UDF（`map_batches` / `map_elements`），优化器无法证明该 UDF 只依赖哪些列或不会修改 `country` 列，出于正确性保底只能停止下推。
+           - 修复方式：优先把 UDF 改写为原生 Polars 表达式；若确需保留局部 UDF，先调用 `.filter(pl.col("country") == "CN")` 过滤原始列，再用 `.select(...)` 裁剪出必要列，最后在最小子集上执行 UDF。调整后重新打印 `lf.explain()`，确认底层节点变为 `PROJECT k/120 COLUMNS` 且 `SELECTION` 已下推到 `Parquet SCAN`。
+
+??? question "习题 3：用标准库模拟列式存储的投影下推与 Row Group 跳块"
+
+    用纯标准库 Python 实现迷你列式扫描器 `optimized_pushdown_scan(row_groups, needed_cols, min_ts)`：
+
+    1. 每个 `RowGroup` 包含各列的 `(min, max)` 统计信息（Zone Maps）和按列存储的数据字典；
+    2. 若某 `RowGroup` 的 `ts` 最大值小于 `min_ts`，直接跳过整块；
+    3. 扫描命中的 `RowGroup` 时，仅读取 `needed_cols` 中的列并累计实际读取的单元格数 `cells_read`；
+    4. 对比无优化全表扫描的结果和读取量，验证汇总值一致且扫描量显著下降。
+
+    ??? note "参考解答"
+
+        ```python
+        from dataclasses import dataclass
+        from typing import Any
+
+
+        @dataclass(frozen=True)
+        class RowGroup:
+            rg_id: int
+            stats: dict[str, tuple[Any, Any]]  # col -> (min_val, max_val)
+            columns: dict[str, list[Any]]      # 按列独立存储
+
+
+        def build_sample_parquet() -> list[RowGroup]:
+            groups: list[RowGroup] = []
+            raw_specs = [
+                (0, [10, 11, 12], [100.0, 200.0, 150.0]),
+                (1, [20, 21, 22], [300.0, 400.0, 500.0]),
+                (2, [30, 31, 32], [600.0, 700.0, 800.0]),
+            ]
+            for rg_id, ts_col, amt_col in raw_specs:
+                n = len(ts_col)
+                cols = {
+                    "ts": ts_col,
+                    "amount": amt_col,
+                    "unused_a": [f"a{i}" for i in range(n)],
+                    "unused_b": [f"b{i}" for i in range(n)],
+                    "unused_c": [f"c{i}" for i in range(n)],
+                }
+                stats = {
+                    "ts": (min(ts_col), max(ts_col)),
+                    "amount": (min(amt_col), max(amt_col)),
+                }
+                groups.append(RowGroup(rg_id=rg_id, stats=stats, columns=cols))
+            return groups
+
+
+        def naive_full_scan(row_groups: list[RowGroup], min_ts: int) -> tuple[float, int]:
+            cells_read = 0
+            total = 0.0
+            for rg in row_groups:
+                loaded = {}
+                for col_name, col_vals in rg.columns.items():
+                    cells_read += len(col_vals)
+                    loaded[col_name] = col_vals
+                for ts_val, amt_val in zip(loaded["ts"], loaded["amount"], strict=True):
+                    if ts_val >= min_ts:
+                        total += amt_val
+            return total, cells_read
+
+
+        def optimized_pushdown_scan(
+            row_groups: list[RowGroup],
+            needed_cols: tuple[str, ...],
+            min_ts: int,
+        ) -> tuple[float, int, list[int]]:
+            cells_read = 0
+            total = 0.0
+            scanned_rg_ids: list[int] = []
+
+            for rg in row_groups:
+                _, ts_max = rg.stats["ts"]
+                # 谓词下推：整块最大时间戳低于阈值时直接跳过
+                if ts_max < min_ts:
+                    continue
+
+                scanned_rg_ids.append(rg.rg_id)
+                # 投影下推：仅解码所需列，忽略未使用的宽表列
+                projected = {}
+                for col_name in needed_cols:
+                    vals = rg.columns[col_name]
+                    cells_read += len(vals)
+                    projected[col_name] = vals
+
+                for ts_val, amt_val in zip(
+                    projected["ts"], projected["amount"], strict=True
+                ):
+                    if ts_val >= min_ts:
+                        total += amt_val
+
+            return total, cells_read, scanned_rg_ids
+
+
+        table = build_sample_parquet()
+        naive_sum, naive_cells = naive_full_scan(table, min_ts=25)
+        opt_sum, opt_cells, scanned_rgs = optimized_pushdown_scan(
+            table, needed_cols=("ts", "amount"), min_ts=25
+        )
+        reduction = (naive_cells - opt_cells) / naive_cells * 100
+
+        print(f"全量扫描 -> total={naive_sum}, cells_read={naive_cells}")
+        print(
+            f"下推扫描 -> total={opt_sum}, cells_read={opt_cells}, "
+            f"scanned_rgs={scanned_rgs}, 减少读取={reduction:.1f}%"
+        )
+        ```
+
+        输出：
+
+        ```text
+        全量扫描 -> total=2100.0, cells_read=45
+        下推扫描 -> total=2100.0, cells_read=6, scanned_rgs=[2], 减少读取=86.7%
+        ```
+
+## 参考资料
+
+- [Polars 官方文档](https://docs.pola.rs/)
+- [Polars 官方文档：Expressions and Contexts](https://docs.pola.rs/user-guide/concepts/expressions-and-contexts/)
+- [Polars 官方文档：Lazy API Optimizations](https://docs.pola.rs/user-guide/lazy/optimizations/)
+- [Polars 官方文档：Streaming Engine](https://docs.pola.rs/user-guide/concepts/streaming/)
+- [Apache Arrow 官方规范：Columnar Format](https://arrow.apache.org/docs/format/Columnar.html)

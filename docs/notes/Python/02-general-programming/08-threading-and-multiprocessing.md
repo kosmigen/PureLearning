@@ -1,96 +1,94 @@
-# 多线程、多进程与并发同步原语
+# 线程、进程与任务同步
 
-在单核性能增长放缓而网络、磁盘等待耗时远高于 CPU 指令周期的今天，能否正确驾驭**并发（Concurrency）**与**并行（Parallelism）**，直接决定了服务的吞吐上限与稳定性。然而，并发编程也是一把双刃剑：一旦脱离单线程顺序执行的保护伞，共享可变状态引发的**竞态条件（Race Condition）**、锁顺序反转引发的**死锁（Deadlock）**、无界缓冲引发的**内存溢出（OOM）**以及多线程 `fork` 引发的底层 C 锁卡死便会接踵而至。
+本文记录 Python 中的多线程同步、线程安全队列、多进程启动机制与共享内存，以及 `concurrent.futures` 执行器编排模式。示例基于 Python 3.14（标准库用法适用于 Python 3.12+，3.13/3.14 新增特性与默认行为变化已注明版本）。
 
-本章从负载特征与开销模型出发，深入拆解 `threading` 同步原语、`queue` 有界背压与 Python 3.13+ 原生 `shutdown()` 机制、`multiprocessing` 启动模型（含 Python 3.14 默认安全演进）与零拷贝共享内存，最终落脚于现代工程首选的 `concurrent.futures` 统一高层执行器。
+## 并发、并行与负载选型
 
-```mermaid
-flowchart TB
-    subgraph Workload["工作负载特征诊断"]
-        IO["I/O 密集型 (网络请求 / 数据库 / 磁盘)\n等待时间 >> CPU 计算时间"]
-        CPU["CPU 密集型 (图像编解码 / 哈希 / 矩阵计算)\n持续占用 ALU 计算核心"]
-    end
+并发程序中，任务的提交顺序、完成顺序和展示顺序是三件不同的事。下面的示例用线程池并发解析一组输入，在允许单项失败的同时按原始下标还原输出顺序：
 
-    subgraph ThreadModel["多线程共享内存模型 (threading / ThreadPoolExecutor)"]
-        T1["Worker Thread 1"]
-        T2["Worker Thread 2"]
-        Shared["共享进程堆内存\n(需 Lock / Queue 保护防竞态)"]
-        T1 <--> Shared
-        T2 <--> Shared
-    end
+```python
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    subgraph ProcModel["多进程隔离并行模型 (multiprocessing / ProcessPoolExecutor)"]
-        P1["Worker Process 1\n(独立解释器与 GIL)"]
-        P2["Worker Process 2\n(独立解释器与 GIL)"]
-        IPC["跨进程通信边界\n(Pipe / Queue 序列化 或 SharedMemory 零拷贝)"]
-        P1 <--> IPC
-        P2 <--> IPC
-    end
 
-    IO -- "中低并发阻塞型库" --> ThreadModel
-    CPU -- "绕过 GIL 跑满多核" --> ProcModel
+def parse(value: str) -> int:
+    return int(value)
+
+
+rows = ["8", "?", "12"]
+answers: list[int | str | None] = [None] * len(rows)
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    future_to_idx = {pool.submit(parse, row): i for i, row in enumerate(rows)}
+    for future in as_completed(future_to_idx):
+        idx = future_to_idx[future]
+        try:
+            answers[idx] = future.result()
+        except ValueError:
+            answers[idx] = "格式错误"
+
+print(answers)
 ```
 
----
+输出：
 
-## 并发与并行选型模型
+```text
+[8, '格式错误', 12]
+```
 
-### 并发（Concurrency）与并行（Parallelism）辨析
+工作线程只返回单项结果，主线程按提交时保存的下标回填列表，失败项不会错位。这里用整数转换演示调度结构；对于如此轻量的计算，直接循环反而更快，只有在替换为阻塞 I/O 或重计算后再评估并发收益。
 
-很多开发者将“并发”和“并行”混为一谈，但在系统架构层面，两者描述的是完全不同的维度（正如 Go 语言创始人 Rob Pike 的经典总结）：
+### 并发与并行的区别
 
-- **并发（Concurrency）是关于“同时应对（Dealing with）许多事情”的程序组织结构**：在一段宏观时间窗口内，多个任务的生命周期相互重叠、交替推进。即便在**单核 CPU** 上，当线程 A 发起网络读取进入内核态休眠等待网卡中断时，调度器立即切入线程 B 执行请求解析——通过把等待空隙重叠起来，单核也能同时推进数百个请求。
-- **并行（Parallelism）是关于“同一物理纳秒同时执行（Doing）许多事情”的硬件运行状态**：依赖多核 CPU，4 个物理核心在同一时刻各自真正执行不同的机器指令流，把原本 40 秒的纯数学计算缩短到约 10 秒。
+并发与并行描述的是两个不同层面：
 
-### I/O 密集型 vs CPU 密集型负载特征与 GIL 边界
+- **并发（Concurrency）**是程序结构问题，指在一段时间内同时推进多个生命周期重叠的任务。即使在单核 CPU 上，当线程 A 发起网络读取进入内核等待时，调度器切换到线程 B 处理请求解析，通过重叠等待时间即可同时推进大量请求。
+- **并行（Parallelism）**是硬件执行状态，指在同一物理时刻由多个 CPU 核心同时执行多条指令流，例如 4 个核心并行跑纯计算任务，将总耗时缩短为原来的约四分之一。
 
-在标准 CPython 构建中，**全局解释器锁（GIL, Global Interpreter Lock）**确保同一进程内同一时刻最多只有一个线程在执行 Python 字节码。但这绝不意味着 Python 多线程“没有用”，关键取决于负载站在 GIL 的哪一侧：
+### I/O 密集型、CPU 密集型与 GIL 边界
 
-| 负载类型 | 运行期行为特征 | CPython GIL 行为 | 首选标准库方案 |
+在标准 CPython 构建中，**全局解释器锁（GIL, Global Interpreter Lock）**保证同一进程内同一时刻最多只有一个线程执行 Python 字节码。多线程是否有收益，取决于工作负载位于 GIL 的哪一侧：
+
+| 负载类型 | 运行期特征 | CPython GIL 行为 | 常用方案 |
 | :--- | :--- | :--- | :--- |
-| **I/O 密集型（I/O-Bound）** | 95% 以上的时间阻塞在网卡收发、DNS 解析、磁盘读写或 `time.sleep` | **发起底层系统调用前自动释放 GIL**，系统调用返回后再重新申请 GIL；各线程在内核态完美并发等待 | 中低并发（数十~数百）选 **`ThreadPoolExecutor`**；超高并发（数千~数万）选 **`asyncio`** |
-| **C/Rust 原生扩展重计算** | 调用 `hashlib` 大块摘要、`zlib`/`zstd` 压缩、`numpy` 矩阵乘法 | 优质原生扩展进入纯 C/Rust 内存循环前会**主动释放 GIL（`Py_BEGIN_ALLOW_THREADS`）** | **`ThreadPoolExecutor`** 即可直接跑满多核，且无需跨进程拷贝数组！ |
-| **纯 Python CPU 密集型** | 在 Python 层执行循环迭代、JSON/AST 遍历、正则匹配、纯 Python 算法 | 线程持续霸占 GIL 直至达到切换间隔（默认 `5 ms`，见 `sys.getswitchinterval()`）才被迫让出，多核退化为单核轮流执行 | **`ProcessPoolExecutor`**（每个子进程拥有独立解释器与独立 GIL，真正多核并行） |
+| I/O 密集型 | 大部分时间在等待网络收发、DNS 解析、磁盘读写或 `time.sleep` | 发起阻塞系统调用前自动释放 GIL，返回后再重新获取，多线程可同时在内核等待 | 中低并发用 `ThreadPoolExecutor`，超高并发连接用 `asyncio` |
+| C/Rust 原生扩展计算 | `hashlib` 大块摘要、`zlib`/`zstd` 压缩、`numpy` 矩阵运算 | 扩展库进入底层循环前主动释放 GIL（`Py_BEGIN_ALLOW_THREADS`） | `ThreadPoolExecutor` 即可利用多核，无需跨进程拷贝数据 |
+| 纯 Python CPU 密集型 | Python 层循环、解析、正则匹配或纯 Python 算法 | 线程持有 GIL 直到切换间隔（默认 `5 ms`，可用 `sys.getswitchinterval()` 查看）才让出，多核退化为交替执行 | `ProcessPoolExecutor`（独立进程与独立 GIL） |
 
-!!! note "Python 3.13 / 3.14 自由线程（Free-Threading）演进"
+> 自 Python 3.13（PEP 703）与 3.14（PEP 779）起，CPython 提供可选的无 GIL 自由线程构建（如 `python3.14t`）。无 GIL 构建下纯 Python 多线程可以直接并行利用多核，但移除 GIL 只去除了 Python 解释器自身的全局锁，并不会让业务代码自动变成线程安全——原本被粗粒度 GIL 掩盖的数据竞争会更早暴露，锁、队列与不可变设计依然必不可少。
 
-    自 PEP 703 与 PEP 779 起，CPython 提供了可选的无 GIL 自由线程构建（如 `python3.14t`）。在无 GIL 构建下，纯 Python 多线程也能直接并行利用多核 CPU；但请注意：**移除 GIL 只移除了“解释器自身的内部锁”，绝不会让你的业务代码自动变线程安全**——相反，原本靠粗粒度 GIL 侥幸掩盖的数据竞争会更剧烈地暴露，因此掌握本章的锁与队列原语反而更加重要！
+### 任务粒度、上下文切换与序列化成本
 
-### 任务粒度、上下文切换与跨进程序列化成本
+并发并不是工作者越多越快，实际加速比受阿姆达尔定律（Amdahl's Law）与物理通信成本限制：
 
-并发并非“开的工作者越多越快”。根据阿姆达尔定律（Amdahl's Law）与通信开销模型，真实加速比受三大物理成本制约：
+1. **线程创建与切换开销**：每个操作系统线程都有独立调用栈（默认数 MB 虚拟地址空间），内核抢占式上下文切换耗时约 `1 ~ 5 µs` 且会带来 CPU 缓存失效。直接裸建数千个线程容易引发调度颠簸（Thrashing）。
+2. **进程启动与 IPC 序列化成本**：创建子进程通常在毫秒至数十毫秒级；父子进程内存隔离，传参和返回值默认需经 `pickle.dumps()`、内核管道传输和 `pickle.loads()`。
+3. **任务粒度控制**：如果把“对 100 万个整数求平方”拆成 100 万次单独的跨进程提交，序列化与管道往返耗时可能比单线程慢上百倍。多进程计算应通过**分块批处理（Chunking）**把单次任务粒度拉高到数十毫秒级，或对大块数组使用 `SharedMemory` 共享内存。
 
-1. **线程创建与抢占切换成本**：每新建一个操作系统线程需分配独立调用栈（默认数 MB 虚拟内存），内核抢占式上下文切换耗时约 `1 ~ 5 µs` 且会导致 CPU L1/L2 缓存失效。若一次性裸开 5,000 个线程，CPU 将陷入调度颠簸（Thrashing）。
-2. **进程启动与 IPC `pickle` 序列化成本**：新建子进程耗时在毫秒至数十毫秒级；更致命的是，父子进程内存隔离，传参和返回结果默认必须经过 **`pickle.dumps()` -> 内核管道传输 -> `pickle.loads()`**。
-3. **任务粒度（Granularity）法则**：如果你把“对 100 万个整数分别求平方”拆成 100 万次单独的跨进程提交，序列化与管道往返耗时将比单线程直接算**慢上百倍**！多进程并行必须采用**分块批处理（Chunking，令单次任务计算耗时至少达到数十毫秒级）**或使用后文介绍的**共享内存（`SharedMemory`）**。
+## 线程生命周期与状态同步 { #threading }
 
----
+使用多线程修改共享数据时，需要先划清哪些多步操作必须作为整体执行，再为其加锁。单个容器操作的原子性并不能自动保证跨步骤业务规则的一致性。
 
-## 多线程与同步原语（`threading`）
+### 线程启动、守护线程与线程局部存储
 
-### `Thread` 生命周期、`daemon=True` 守护语义与 `threading.local()`
+标准库 `threading` 直接封装操作系统原生线程（POSIX `pthread` 或 Windows Thread）：
 
-底层模块 `threading` 直接映射操作系统原生线程（POSIX `pthread` 或 Windows Thread）：
-
-- **标准生命周期**：实例化 `t = threading.Thread(target=fn, args=(...), name="worker-1")` 时操作系统尚未分配线程；调用 `t.start()` 后才真正派生内核线程并发执行；主线程调用 **`t.join(timeout=...)`** 阻塞等待其结束汇合。注意同一个 `Thread` 对象只能 `start()` 一次。
-- **`daemon=True`（守护线程）的真实退出语义**：
-    - Python 进程退出的判定条件是：**所有非守护线程（`daemon=False`，默认）均已运行结束**。只要还有一个普通子线程卡在死循环里，主线程执行到底后进程也不会退出！
-    - 反之，标记为 `daemon=True` 的线程仅作为后台陪跑（如心跳上报、内存指标采样）：一旦所有非守护线程结束，解释器会**立即强行销毁所有守护线程**——此时守护线程正在执行的代码会被突然截断，**其 `finally` 块不会完整执行，未刷盘的文件可能损坏**！因此，凡是涉及写磁盘、写数据库或网络事务提交的工作线程，绝不能简单依赖 `daemon=True` 一关了之，而应配合 `Event` 或 `Queue.shutdown()` 显式通知并 `join()` 回收。
-- **`threading.local()` 线程局部存储（Thread-Local Storage）**：创建一个全局看起来是同一个对象、但每个线程读写属性时底层自动隔离到各自独立字典的容器，常用于缓存**非线程安全但可按线程复用的重资源**（如每个工作线程各自持有一条独立的 `sqlite3.Connection` 或日志追踪上下文）：
+- **生命周期**：构造 `t = threading.Thread(target=fn, args=(...), name="worker-1")` 时线程尚未创建；调用 `t.start()` 后才派生内核线程开始运行；调用 `t.join(timeout=...)` 等待线程结束。同一个 `Thread` 实例只能调用一次 `start()`。
+- **守护线程（`daemon=True`）的退出语义**：Python 进程在**所有非守护线程（`daemon=False`，默认）运行结束**后才会退出。只要还有一个普通子线程停在循环里，主线程跑完后进程也不会终止。标记为 `daemon=True` 的线程用于非关键后台陪跑（如周期心跳或指标采样）：当最后一个非守护线程退出时，解释器会直接强行终止所有守护线程，其 `finally` 块不会运行，未刷盘的文件可能损坏。涉及写文件、写数据库或事务提交的线程不应依赖 `daemon=True`，而应通过 `Event` 或 `Queue.shutdown()` 显式通知退出并 `join()` 回收。
+- **线程局部存储（`threading.local()`）**：对外表现为一个共享对象，但在不同线程中读写其属性时底层自动隔离到各线程独立字典中，常用于缓存非线程安全但可按线程复用的资源（例如每个线程各自持有一条 `sqlite3.Connection` 或追踪上下文）。
 
 ```python
 import threading
 
-# 每个线程访问 tls.trace_id 时互不干扰，物理隔离
 tls = threading.local()
 observed: dict[str, str] = {}
 obs_lock = threading.Lock()
 
+
 def handle_request(worker_name: str, req_id: str) -> None:
     tls.trace_id = req_id
-    # 即使并发交错，当前线程读回的永远是自己写入的 req_id
     with obs_lock:
         observed[worker_name] = tls.trace_id
+
 
 threads = [
     threading.Thread(target=handle_request, args=(f"t-{i}", f"req-{i:03d}"))
@@ -101,14 +99,20 @@ for t in threads:
 for t in threads:
     t.join()
 
-assert observed == {"t-0": "req-000", "t-1": "req-001", "t-2": "req-002", "t-3": "req-003"}
+print(dict(sorted(observed.items())))
 ```
 
-### 竞态条件（Race Condition）复现与互斥锁（`Lock` / `RLock`）
+输出：
 
-当多个线程同时对同一个可变对象执行**“读取 -> 计算 -> 写回（Read-Modify-Write）”**操作时，哪怕源码只有短短一行 `balance += amount`，在字节码层面也至少拆分为读取旧值、加法运算、写回属性三步。一旦操作系统或解释器在“读取旧值”之后、“写回新值”之前发生线程切换，后写回的线程就会直接覆盖掉前一个线程刚算出的增量，造成经典的**更新丢失（Lost Update）**！
+```text
+{'t-0': 'req-000', 't-1': 'req-001', 't-2': 'req-002', 't-3': 'req-003'}
+```
 
-我们来亲手复现这一线上资金扣减事故，并用 **`threading.Lock`** 修复它：
+### 竞态条件与互斥锁（`Lock` / `RLock`）
+
+当多个线程同时对同一可变状态执行**读取 -> 计算 -> 写回（Read-Modify-Write）**时，即使源码只有一行 `balance += amount`，在字节码层面也分为读取、加法、写回三步。如果在读取旧值与写回新值之间发生线程切换，后写回的线程就会覆盖前一个线程的增量，造成**更新丢失（Lost Update）**。
+
+下面的示例复现了未加锁账户的更新丢失，并用 `threading.Lock` 修复：
 
 ```python
 import threading
@@ -120,9 +124,8 @@ class UnsafeAccount:
         self.balance = balance
 
     def deposit(self, amount: int) -> None:
-        # 复现非原子 Read-Modify-Write：在读取与写回之间发生线程切换导致更新丢失！
         current = self.balance
-        time.sleep(0.0001)  # 模拟一次极短暂的日志/校验切换窗口
+        time.sleep(0.0001)  # 放大读写之间的切换窗口
         self.balance = current + amount
 
 
@@ -132,7 +135,6 @@ class SafeAccount:
         self._lock = threading.Lock()
 
     def deposit(self, amount: int) -> None:
-        # 始终使用 with self._lock: 上下文管理器，保证即使抛异常也必定释放锁！
         with self._lock:
             current = self.balance
             time.sleep(0.0001)
@@ -142,24 +144,27 @@ class SafeAccount:
 unsafe_acc = UnsafeAccount()
 safe_acc = SafeAccount()
 
-t_unsafe = [threading.Thread(target=unsafe_acc.deposit, args=(10,)) for _ in range(20)]
-t_safe = [threading.Thread(target=safe_acc.deposit, args=(10,)) for _ in range(20)]
+workers = (
+    [threading.Thread(target=unsafe_acc.deposit, args=(10,)) for _ in range(20)]
+    + [threading.Thread(target=safe_acc.deposit, args=(10,)) for _ in range(20)]
+)
+for w in workers:
+    w.start()
+for w in workers:
+    w.join()
 
-for t in t_unsafe + t_safe:
-    t.start()
-for t in t_unsafe + t_safe:
-    t.join()
-
-# 未加锁账户必定发生严重的更新丢失（远小于 200），而加锁账户精确等于 200
-assert unsafe_acc.balance < 200
-assert safe_acc.balance == 200
+print("unsafe < 200:", unsafe_acc.balance < 200)
+print("safe balance:", safe_acc.balance)
 ```
 
-#### 何时必须用可重入锁 `threading.RLock`？
+输出：
 
-普通互斥锁 `threading.Lock` 是**不认主人**的：哪怕是**同一个线程**已经拿到了 `self._lock`，如果在未释放前再次申请同一把 `self._lock`（例如类的公开方法 `deposit_with_bonus()` 先加锁，内部又调用了同样需要加同一把锁的 `deposit()` 方法），普通 `Lock` 会**当场自己把自己永久死锁**！
+```text
+unsafe < 200: True
+safe balance: 200
+```
 
-此时应改用**可重入锁 `threading.RLock`（Reentrant Lock）**：它在内部记录 `(持有者线程 ID, 递归获取计数)`——同一线程允许嵌套 `acquire()` 任意次，只要退出相应次数的 `with self._rlock:` 使计数归零，锁便正常释放给其他线程：
+普通互斥锁 `threading.Lock` 不区分持有线程：如果同一个线程已经获取了 `self._lock`，在释放前又嵌套调用了同样请求 `self._lock` 的方法，该线程会当场自我死锁。此时应使用可重入锁 **`threading.RLock`**，它内部维护持有线程 ID 与递归计数，同一线程可多次进入 `with self._rlock:`，退出相同次数后归零释放：
 
 ```python
 import threading
@@ -171,53 +176,55 @@ class Ledger:
         self.entries: list[int] = []
 
     def add_entry(self, val: int) -> None:
-        with self._rlock:  # 嵌套第 2 次获取：同一线程直接放行，计数变为 2
+        with self._rlock:  # 同一线程第 2 次进入，计数加 1
             self.entries.append(val)
 
     def add_pair(self, a: int, b: int) -> None:
-        with self._rlock:  # 第 1 次获取：记录当前线程为 owner，计数变为 1
+        with self._rlock:  # 第 1 次进入，绑定持有线程
             self.add_entry(a)
             self.add_entry(b)
 
 
 ledger = Ledger()
 ledger.add_pair(1, 2)
-assert ledger.entries == [1, 2]
+print(ledger.entries)
 ```
 
-### 协作同步原语全景：`Event`、`Condition`、`BoundedSemaphore` 与 `Barrier`
+输出：
 
-除了保护临界区的互斥锁，`threading` 还提供了四类专职于**线程间节奏协调与并发限流**的高阶同步原语：
+```text
+[1, 2]
+```
 
-| 同步原语 | 核心内部状态 | 典型工程场景 | 关键注意事项 |
+### 协作同步原语：`Event`、`Condition`、`BoundedSemaphore` 与 `Barrier`
+
+除互斥锁外，`threading` 还提供四类用于节奏协调与并发限流的同步原语：
+
+| 同步原语 | 内部状态 | 典型用途 | 注意事项 |
 | :--- | :--- | :--- | :--- |
-| **`Event`** | 单个布尔标志位（初值 `False`） | 主线程向所有后台线程广播**启动发令枪**或**优雅停机信号** | `wait(timeout)` 在标志为 `True` 时零阻塞立即通过 |
-| **`Condition`** | 一把锁 + 等待线程队列 | 复杂状态谓词等待（如连接池归还唤醒、手写定制缓冲池） | **严禁用 `if` 检查条件！必须用 `while not pred:` 或 `cond.wait_for(pred)` 抵御虚假唤醒（Spurious Wakeup）** |
-| **`BoundedSemaphore(N)`** | 最大上限固定为 `N` 的令牌计数器 | 限制最多允许 `N` 个线程同时访问数据库连接或外部限流 API | 相比普通 `Semaphore`，若因 Bug 多调了一次 `release()` 使计数超过初始值 `N`，会**立即抛出 `ValueError`** 暴露缺陷！ |
-| **`Barrier(parties)`** | 阶段汇合栅栏（满 `parties` 个线程到达后同时放行） | 多线程并行压测同时起跑、分阶段网格数值模拟 | 若某线程崩溃可调用 `barrier.abort()` 令其余等待线程立即收到 `BrokenBarrierError` 脱离苦等 |
-
-下面通过一段紧凑可运行的代码同时验证 `Condition.wait_for()`、`BoundedSemaphore` 与 `Barrier` 的协作效果：
+| `Event` | 布尔标志位（初始 `False`） | 主线程向多个工作线程广播启动或停机信号 | 标志为 `True` 时 `wait(timeout)` 立即返回 |
+| `Condition` | 一把锁 + 等待队列 | 等待复杂状态谓词成立（如自定义连接池归还） | 不能用 `if` 判断条件；必须用 `while not pred:` 或 `cond.wait_for(pred)` 防止虚假唤醒（Spurious Wakeup） |
+| `BoundedSemaphore(N)` | 上限固定为 `N` 的令牌计数器 | 限制最多 `N` 个线程同时访问外部服务或连接池 | 与普通 `Semaphore` 不同，多余调用 `release()` 超过上限时会立即抛出 `ValueError` |
+| `Barrier(parties)` | 阶段汇合栅栏 | 压测并发对齐起跑、分阶段计算同步 | 任一线程异常退出时可调用 `barrier.abort()`，其余等待线程立即收到 `BrokenBarrierError` |
 
 ```python
 import threading
 import time
 
-# 1. BoundedSemaphore：严格限制并发峰值绝不超过 2，且拦截多余 release()
+# 1. BoundedSemaphore 拦截多余的 release()
 limiter = threading.BoundedSemaphore(2)
 try:
-    limiter.release()  # 未 acquire 却直接 release -> 立即报错拦截 Bug！
-    caught_over_release = False
-except ValueError:
-    caught_over_release = True
-assert caught_over_release is True
+    limiter.release()
+except ValueError as exc:
+    print("over-release:", type(exc).__name__)
 
-# 2. Barrier + Condition：3 个工作线程先在栅栏处对齐起跑，完成后通过 Condition 唤醒汇总者
+# 2. Barrier 对齐起跑 + Condition.wait_for 等待全部完成
 start_barrier = threading.Barrier(parties=3, timeout=2.0)
 ready_cond = threading.Condition()
 completed_workers: list[int] = []
 
+
 def staged_worker(worker_id: int) -> None:
-    # 等待全部 3 个线程就绪后再同时冲线执行
     start_barrier.wait()
     with limiter:
         time.sleep(0.01)
@@ -225,29 +232,35 @@ def staged_worker(worker_id: int) -> None:
         completed_workers.append(worker_id)
         ready_cond.notify_all()
 
+
 workers = [threading.Thread(target=staged_worker, args=(i,)) for i in range(3)]
 for w in workers:
     w.start()
 
 with ready_cond:
-    # wait_for 内部自动用 while 循环重检谓词，彻底免疫操作系统虚假唤醒
     all_done = ready_cond.wait_for(lambda: len(completed_workers) == 3, timeout=2.0)
 
 for w in workers:
     w.join()
 
-assert all_done is True
-assert sorted(completed_workers) == [0, 1, 2]
+print("all_done:", all_done, "workers:", sorted(completed_workers))
 ```
 
-### 死锁（Deadlock）复现与“全局固定锁序 / 超时锁”预防策略
+输出：
 
-当线程 1 持有锁 A 并等待获取锁 B，而同一时刻线程 2 恰好持有锁 B 并等待获取锁 A（例如 `transfer(acct_a, acct_b)` 与 `transfer(acct_b, acct_a)` 并发执行），便满足了死锁的**循环等待（Circular Wait）**条件——双方将永远卡死直到天荒地老。
+```text
+over-release: ValueError
+all_done: True workers: [0, 1, 2]
+```
 
-工程上消灭多锁死锁有两套标准武器：
+### 死锁成因与预防策略
 
-1. **首选根治方案——全局固定加锁顺序（Canonical Lock Ordering）**：无论业务调用方传入的是 `(acct_a, acct_b)` 还是 `(acct_b, acct_a)`，在真正加锁前一律先按对象的**全局唯一不变键（如账户 `account_id` 或 `id(lock)`）从小到大排序**，严格按照“先锁小 ID，再锁大 ID”的顺序加锁。这从数学上彻底斩断了环形等待图的闭合可能！
-2. **兜底防御方案——带超时的锁获取（`lock.acquire(timeout=...)`）**：当动态锁集合无法提前静态排序时，使用上下文管理器封装带超时的 `acquire(timeout)`，超时拿不到锁时立即释放已持有的锁并退避重试。
+当线程 1 持有锁 A 并等待锁 B，同时线程 2 持有锁 B 并等待锁 A（例如并发执行 `transfer(a, b)` 与 `transfer(b, a)`），就形成了**循环等待（Circular Wait）**死锁。
+
+处理多锁竞争有两种常用策略：
+
+1. **全局固定加锁顺序（首选）**：加锁前将涉及的对象按稳定唯一的键（例如 `account_id` 或 `id(lock)`）去重并升序排列，始终按“先小后大”顺序获取锁，退出时逆序释放。这样可以彻底打破环形等待条件。
+2. **带超时的锁获取**：当锁集合动态变化、无法提前排序时，使用 `lock.acquire(timeout=...)`；若获取失败则释放已持有的锁，短暂退避后重试。
 
 ```python
 from contextlib import contextmanager
@@ -264,9 +277,11 @@ class BankAccount:
 
 @contextmanager
 def acquire_ordered(*accounts: BankAccount):
-    """按 account_id 严格升序加锁，从根源消除 AB-BA 死锁，并在退出时逆序释放。"""
-    # 去重并按唯一主键升序排列（防止自我转账 transfer(a, a) 重复锁同一对象）
-    unique_sorted = sorted({acc.account_id: acc for acc in accounts}.values(), key=lambda a: a.account_id)
+    """按 account_id 去重并升序加锁，消除 AB-BA 死锁，退出时逆序释放。"""
+    unique_sorted = sorted(
+        {acc.account_id: acc for acc in accounts}.values(),
+        key=lambda a: a.account_id,
+    )
     acquired: list[threading.Lock] = []
     try:
         for acc in unique_sorted:
@@ -290,31 +305,33 @@ def safe_transfer(src: BankAccount, dst: BankAccount, amount: int) -> None:
 a1 = BankAccount(account_id=101, balance=1000)
 a2 = BankAccount(account_id=202, balance=1000)
 
-# 高强度双向对冲并发转账：由于全局升序先锁 101 再锁 202，绝对不会发生死锁，且总金额严格守恒！
-t_forward = [threading.Thread(target=safe_transfer, args=(a1, a2, 5)) for _ in range(100)]
-t_backward = [threading.Thread(target=safe_transfer, args=(a2, a1, 3)) for _ in range(100)]
-for t in t_forward + t_backward:
+threads = (
+    [threading.Thread(target=safe_transfer, args=(a1, a2, 5)) for _ in range(100)]
+    + [threading.Thread(target=safe_transfer, args=(a2, a1, 3)) for _ in range(100)]
+)
+for t in threads:
     t.start()
-for t in t_forward + t_backward:
+for t in threads:
     t.join()
 
-assert a1.balance + a2.balance == 2000
-assert a1.balance == 800 and a2.balance == 1200
+print("a1:", a1.balance, "a2:", a2.balance, "total:", a1.balance + a2.balance)
 ```
 
----
+输出：
 
-## 线程安全队列与生产者-消费者背压（`queue`）
+```text
+a1: 800 a2: 1200 total: 2000
+```
 
-在多线程工程实践中有一条黄金忠告：**“不要通过共享内存来通信，而要通过通信来共享数据。”** 与其让十几个线程拿着好几把 `Lock` 和 `Condition` 小心翼翼地修改全局字典，不如用标准库 `queue` 模块把它们解耦成清晰的**生产者-消费者流水线（Producer-Consumer Pipeline）**。
+## 线程安全队列与背压控制
 
-### 三种队列语义：`Queue`、`PriorityQueue` 与 `LifoQueue`
+比起手工操作共享列表与条件变量，线程间传递任务优先使用标准库 `queue`。它内部已封装互斥锁与条件变量，所有 `put()` 与 `get()` 调用都是线程安全的。
 
-`queue` 模块内置了完整的互斥锁与条件变量通知机制，所有 `.put()` 与 `.get()` 调用天然线程安全：
+### 三种标准队列语义
 
-- **`queue.Queue(maxsize=0)`**：标准先进先出（FIFO）队列，用于任务分发流水线；
-- **`queue.PriorityQueue(maxsize=0)`**：基于最小堆（`heapq`）实现的优先级队列，数值越小越先出队。**工程技巧**：务必用 `@dataclass(order=True)` 将业务负载标记为 `compare=False`，防止两个同优先级任务去比较不可排序的 `dict` 抛出 `TypeError`；
-- **`queue.LifoQueue(maxsize=0)`**：后进先出栈（LIFO），常用于需要优先复用最近刚归还的热连接池或深度优先图搜索。
+- **`queue.Queue(maxsize=0)`**：先进先出（FIFO）队列，适合常规任务流水线。
+- **`queue.PriorityQueue(maxsize=0)`**：基于 `heapq` 最小堆的优先级队列，较小的值先出队。封装任务对象时，建议使用 `@dataclass(order=True)` 添加自增序号 `seq` 打破同优先级平局，并将业务负载标为 `field(compare=False)`，避免比较不可排序的 `dict` 时抛出 `TypeError`。
+- **`queue.LifoQueue(maxsize=0)`**：后进先出栈（LIFO），适合优先复用最近归还的连接对象或深度优先遍历。
 
 ```python
 from dataclasses import dataclass, field
@@ -324,7 +341,7 @@ import queue
 @dataclass(order=True)
 class PrioritizedJob:
     priority: int
-    seq: int  # 同优先级下按提交序号 FIFO 打破平局
+    seq: int
     payload: dict[str, object] = field(compare=False)
 
 
@@ -334,34 +351,34 @@ pq.put(PrioritizedJob(priority=1, seq=2, payload={"task": "urgent-a"}))
 pq.put(PrioritizedJob(priority=1, seq=3, payload={"task": "urgent-b"}))
 
 order = [pq.get_nowait().payload["task"] for _ in range(3)]
-assert order == ["urgent-a", "urgent-b", "low"]
+print(order)
 ```
 
-### 有界队列 `Queue(maxsize=N)` 与内存安全背压（Backpressure）
+输出：
 
-线上服务最危险的反模式之一就是随手写下无界队列 **`q = queue.Queue()`**（默认 `maxsize=0` 代表容量无限）：
-当上游日志读取线程每秒塞入 `10,000` 条消息，而下游数据库写入线程遇到网络抖动降速到每秒仅能消费 `200` 条时，每秒净积压 `9,800` 个对象——短短几分钟内，队列就会吃光服务器全部物理内存，触发 Linux OOM Killer 强杀整个进程！
+```text
+['urgent-a', 'urgent-b', 'low']
+```
 
-**有界队列 `Queue(maxsize=N)`** 正是单机内存级**背压（Backpressure）**的标准实现：
-- 一旦队列中未取走的元素达到上限 `N`，上游生产者再次调用 `q.put(item)` 时会被**自动挂起阻塞**（或配合 `timeout` 抛出 `queue.Full` 执行快速降级丢弃），迫使上游放慢读取磁盘/网卡的速度，将整条流水线的内存占用严格锁死在 `O(N)` 常数级！
-- 搭配消费者处理完元素后调用的 **`q.task_done()`**，主线程可通过 **`q.join()`** 精确等待队列中最后一条在途任务真正处理完毕（而不仅仅是“被取出了队列”）。
+### 有界队列与内存背压
 
-### 多生产者多消费者优雅退出：哨兵值 vs Python 3.13+ 原生 `Queue.shutdown()`
+默认的 `queue.Queue()`（`maxsize=0`）容量无上限。当上游生产速度持续快于下游消费速度（例如日志采集快于数据库落盘）时，未消费对象会不断堆积直至耗尽内存并触发系统 OOM。
 
-如何通知阻塞在 `q.get()` 上的 `C` 个消费者线程“所有 `P` 个生产者都已经收工，大家处理完剩余库存就可以下班了”？
+传入正整数上限 `queue.Queue(maxsize=N)` 即可在单机内形成**背压（Backpressure）**：队列达到上限 `N` 后，上游的 `put()` 会自动阻塞（或配合 `timeout` 抛出 `queue.Full` 走降级丢弃逻辑），把队列内存占用限制在 `O(N)` 范围内。消费者每处理完一项后在 `finally` 中调用 `q.task_done()`，主线程便可调用 `q.join()` 精确等待所有已入队且在途的任务处理完毕。
 
-1. **传统哨兵模式（Sentinel Pattern，兼容 Python `<= 3.12`）**：等所有生产者线程 `join()` 结束后，由协调者向队列精确投递 `C` 个特殊标记对象 `_STOP = object()`（或者某消费者拿到 `_STOP` 后再 `q.put(_STOP)` 接力传给下一个兄弟线程）。一旦生产者和消费者数量动态伸缩，哨兵计数极易写漏导致个别线程永久挂起。
-2. **现代首选：Python 3.13+ 原生 `Queue.shutdown(immediate=False)` 与 `queue.ShutDown` 异常**！
-    - 调用 **`q.shutdown()`**（默认 `immediate=False`）后：
-        - 任何后续试图调用 `q.put()` 的生产者会立即收到 `queue.ShutDown` 异常（拒收新数据）；
-        - 消费者继续正常 `q.get()` 抽干队列里已经积压的所有存量任务；**一旦队列排空，所有当前阻塞及后续调用 `q.get()` 的消费者线程都会整齐划一地收到 `queue.ShutDown` 异常**，干净利落地跳出 `while True` 循环！
-    - 若传入 `q.shutdown(immediate=True)`，则直接丢弃未消费积压项并立即唤醒所有阻塞在 `put()` 和 `get()` 上的线程抛出 `ShutDown`，适用于紧急熔断中止。
+### 多生产者多消费者的有序退出
+
+当存在 `P` 个生产者和 `C` 个阻塞在 `q.get()` 的消费者时，常见退出方式有两种：
+
+1. **哨兵对象模式（兼容 Python 3.12 及更早版本）**：等所有生产者 `join()` 完成后，向队列投递 `C` 个哨兵对象 `_STOP = object()`。当消费者数量会动态伸缩时，维护准确的哨兵个数容易出错。
+2. **`Queue.shutdown(immediate=False)` 与 `queue.ShutDown`（Python 3.13+ 新增）**：
+   - 调用 `q.shutdown()`（默认 `immediate=False`）后，后续 `q.put()` 会立即抛出 `queue.ShutDown` 拒绝新数据；消费者继续正常取完队列中已有的存量项，队列排空后所有等待和后续调用 `q.get()` 的消费者统一收到 `queue.ShutDown` 退出循环。
+   - 传入 `q.shutdown(immediate=True)` 则立即丢弃未消费项并唤醒所有阻塞在 `put()` 和 `get()` 的线程抛出 `ShutDown`，适合紧急中止。
 
 ```python
 import queue
 import threading
 
-# 实战：3 个生产者 + 2 个消费者 + 有界背压队列 (maxsize=4) + Python 3.13+ 原生 shutdown()
 bounded_q: queue.Queue[int] = queue.Queue(maxsize=4)
 results: list[int] = []
 res_lock = threading.Lock()
@@ -369,7 +386,6 @@ res_lock = threading.Lock()
 
 def producer(start: int, count: int) -> None:
     for val in range(start, start + count):
-        # 当队列满 4 个元素时自动阻塞施加背压，内存绝不无限膨胀
         bounded_q.put(val)
 
 
@@ -378,7 +394,6 @@ def consumer() -> None:
         try:
             item = bounded_q.get()
         except queue.ShutDown:
-            # 队列已关闭且存量元素全部排空，优雅退出循环！
             break
         try:
             with res_lock:
@@ -392,75 +407,67 @@ consumers = [threading.Thread(target=consumer) for _ in range(2)]
 
 for t in producers + consumers:
     t.start()
-
-# 1. 等待全部上游生产者投递完毕
 for p in producers:
     p.join()
 
-# 2. 宣布关闭队列（无需计算消费者人数投递哨兵！存量 15 条任务会被自动排空后唤醒所有消费者）
 bounded_q.shutdown()
 bounded_q.join()
-
 for c in consumers:
     c.join()
 
-assert len(results) == 15
-assert sorted(results) == sorted(x * 2 for i in range(3) for x in range(i * 10, i * 10 + 5))
+print("count:", len(results))
+print("sample:", sorted(results)[:6])
 ```
 
----
+输出：
 
-## 多进程与跨进程通信（`multiprocessing`）
+```text
+count: 15
+sample: [0, 2, 4, 6, 8, 20]
+```
 
-当面对纯 Python CPU 密集型计算（图像特征提取、大规模文本清洗、密码学仿真）时，`multiprocessing` 通过创建多个独立的操作系统进程，让每个子进程拥有各自独立的虚拟地址空间与独立的 Python 解释器实例，彻底绕开单进程 GIL 限制。
+## 多进程启动机制与跨进程通信 { #multiprocessing }
 
-### 三种启动方式深度对比：`spawn`、`forkserver` 与 `fork`（及 Python 3.14 重大变革）
+多进程通过独立的操作系统进程绕开单进程 GIL 限制，但各子进程拥有独立虚拟地址空间。编写跨平台多进程代码时，应关注启动方式、参数可序列化性以及主入口保护。
 
-在不同操作系统与不同 Python 版本下，子进程的底层诞生机制存在本质差异，这也是无数“在本地跑得好好的，上线就死锁或崩溃”事故的根源：
+### 三种启动方式：`spawn`、`forkserver` 与 `fork`
 
-| 启动方式 | 底层创建机制 | 平台默认状态（Python 3.14 基准） | 速度与内存特征 | 多线程安全性与约束 |
+不同操作系统和 Python 版本下的进程启动机制存在明显差异：
+
+| 启动方式 | 创建机制 | 平台默认（Python 3.14） | 速度与内存特征 | 线程安全性与使用约束 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`spawn`** | 启动一个**全新的 Python 解释器可执行进程**，重新导入主模块并反序列化执行目标函数 | **Windows 与 macOS 默认**（POSIX 无句柄传递能力时的回退默认） | 启动较慢，内存完全干净隔离 | **100% 线程安全**；所有参数与目标函数**必须支持 `pickle` 序列化**，且**必须加 `if __name__ == "__main__":`** |
-| **`forkserver`** | 首次需要时先启动一个极简、纯净的**单线程服务器进程**；后续每要创建新 Worker，均请求该干净服务进程派生子进程 | **Python 3.14 起成为 Linux 默认启动方式！**（取代了延续十余年的 `fork` 默认） | 兼顾干净隔离与较快的后续派生速度 | **线程安全**（彻底避开对业务多线程父进程直接 `fork`）；**同样要求可 `pickle` 且必须加 `if __name__ == "__main__":`** |
-| **`fork`** | 直接调用内核 `os.fork()`，按写时复制（Copy-on-Write）瞬间克隆父进程当前内存页 | Python `<= 3.13` 时的 Linux 旧默认；**3.14 起仅在显式指定时启用，不推荐** | 启动极快，只读大对象可直接通过内存页继承 | **极度危险！只要父进程中存在后台线程（如日志、gRPC、OpenSSL、连接池线程），直接 `fork` 极易触发底层互斥锁永久死锁！** |
+| `spawn` | 启动全新的 Python 解释器进程，重新导入主模块并反序列化目标函数与参数 | Windows 与 macOS 默认 | 启动较慢，内存干净隔离 | 线程安全；目标函数和参数必须可 `pickle`，且必须有 `if __name__ == "__main__":` |
+| `forkserver` | 首次使用时启动一个干净的单线程服务进程，后续工作进程由它派生 | **Python 3.14 起成为 Linux 默认**（替代旧默认的 `fork`） | 隔离干净，后续派生速度优于 `spawn` | 线程安全；同样要求参数可 `pickle` 且具备 `if __name__ == "__main__":` |
+| `fork` | 直接调用 `os.fork()`，按写时复制（Copy-on-Write）克隆父进程地址空间 | Python 3.13 及以前 Linux 默认；3.14 起不再默认 | 启动极快，可共享只读内存页 | 父进程存在后台线程时极易死锁，不推荐在多线程程序中启用 |
 
-!!! warning "深度原理解析：为什么多线程进程调用 `fork` 会导致诡异死锁？"
+**为什么多线程进程调用 `fork` 会死锁**：按 POSIX 规范，多线程父进程调用 `os.fork()` 时，内核会复制此刻的全部内存页，但子进程中**只保留发起 `fork()` 的那一个线程**，其他线程在子进程里直接消失。如果 `fork()` 发生的瞬间，父进程中的另一条线程（例如日志、gRPC、OpenSSL 或连接池线程）正好持有了 C 层 `malloc` 或 `logging` 的互斥锁，子进程继承到的这把锁就永远停在已锁定状态，且再也没有拥有者线程能释放它。只要子进程随后写日志或分配内存申请同一把锁，就会永久挂起。这也是 macOS 自 Python 3.8 改用 `spawn`，而 Python 3.14（`gh-84559`）在 Linux 上将默认方式切换为 `forkserver` 的根本原因。
 
-    根据 POSIX 标准，当一个拥有 5 个线程的父进程调用 `os.fork()` 时，内核克隆出的子进程完整复制了父进程那一瞬间的全部内存状态，但**子进程里只保留了调用 `fork()` 的那 1 个线程，其余 4 个线程在子进程里人间蒸发了**！
-    假如在 `fork()` 发生的纳秒瞬间，父进程里的线程 2 正好执行到 C 底层 `malloc()` 或 Python `logging` 内部并**锁住了某把互斥锁 M**——那么子进程继承过来的锁 M 也处于“已锁定”状态，但唯一能解锁它的线程 2 在子进程里根本不存在！随后子进程只要打印一行日志或分配一次内存去申请锁 M，就会**永久死锁，连 `Ctrl+C` 都救不回来**。
-    这正是 macOS 早在 Python 3.8 就切换为 `spawn`，而 **Python 3.14（`gh-84559`）终于在 Linux 上也正式废除 `fork` 默认地位、全面切换为安全的 `forkserver` / `spawn` 语义**的根本原因！
+**为什么必须写 `if __name__ == "__main__":`**：在 `spawn` 和 `forkserver` 模式下，子进程会重新导入主脚本以定位目标函数（导入时该模块的 `__name__` 为 `"__mp_main__"` 而非 `"__main__"`）。如果将 `Process().start()` 直接写在模块顶层而不加主入口保护，子进程导入时会再次尝试启动新进程，触发递归派生（CPython 引导检查会抛出 `RuntimeError: An attempt has been made to start a new process before the current process has finished its bootstrapping phase`）。
 
-#### 为什么必须加 `if __name__ == "__main__":` 保护？
+在可复用库代码中，不要调用 `multiprocessing.set_start_method()` 修改全局设置，应允许调用方传入 `mp_context`，并在测试中显式使用 `multiprocessing.get_context("spawn")` 验证顶层函数可导入、参数可序列化。
 
-在 `spawn` 与 `forkserver` 模式下，新启动的子进程并不知道你要调用的函数长什么样，它必须先**重新导入（`import`）你的主脚本文件**以拿到函数定义（此时主脚本在子进程中的 `__name__` 为 `"__mp_main__"` 而非 `"__main__"`）。
+### 管道与跨进程队列（`Pipe` / `Queue`）
 
-如果你把 `Process(...).start()` 或 `ProcessPoolExecutor()` 直接裸写在脚本顶层而没有包裹在 `if __name__ == "__main__":` 里：
-父进程启动子进程 A -> 子进程 A 导入主脚本 -> 导入过程中又执行顶层的 `Process().start()` 去启动孙子进程 B -> 孙子进程 B 又导入主脚本……瞬间演化为耗尽系统进程表的**进程炸弹（Fork Bomb）**（CPython 检测到正在引导阶段再次派生进程时会紧急抛出 `RuntimeError: An attempt has been made to start a new process before the current process has finished its bootstrapping phase`）。
+因为父子进程内存隔离，子进程修改全局变量不会反映到父进程。常规对象通信主要有两种通道：
 
-此外，工程中切勿调用修改全局状态的 `multiprocessing.set_start_method()`（在库代码中调用会与宿主程序冲突报错），**推荐始终使用 `ctx = multiprocessing.get_context("spawn")` 创建显式上下文对象**，确保开发机（macOS/Windows）与生产容器（Linux）行为 100% 一致！同时牢记：**传给子进程的目标函数必须定义在模块顶层**，不能使用局部嵌套函数或 `lambda`（否则 `pickle` 无法按模块路径定位该函数）。
+- **`ctx.Pipe(duplex=True)`**：基于操作系统管道或 UNIX 域套接字的点对点连接 `(conn1, conn2)`，仅适合两个进程直接通信，开销较低。
+- **`ctx.Queue(maxsize=N)`**：在管道之上叠加跨进程锁与后台喂料线程（Feeder Thread），支持多生产者进程与多消费者进程安全并发读写。
 
-### 跨进程通信（IPC）：`Pipe` 与 `multiprocessing.Queue`
-
-由于父子进程虚拟内存完全隔离，在子进程里修改全局变量 `RESULT.append(x)` 对父进程**完全不可见**。跨进程交换常规对象主要有两种通道：
-
-- **`ctx.Pipe(duplex=True)`**：底层基于操作系统的匿名管道或 UNIX 域套接字对，提供两端连接对象 `(conn1, conn2)`，仅支持**两个进程点对点**高速收发（`send(obj)` / `recv()`），开销最小；
-- **`ctx.Queue(maxsize=N)`**：在管道之上叠加了跨进程信号量锁与后台喂料线程（Feeder Thread），支持**多生产者进程 - 多消费者进程**安全并发读写。
+使用跨进程 `Queue` 时，**应先从结果队列把数据取完，再调用 `proc.join()`**。如果子进程往队列里放入了较大对象而父进程未取走，子进程的后台喂料线程可能阻塞在管道写入上，父进程先 `join()` 就会陷入互相等待。
 
 ```python
 import multiprocessing as mp
 
 
 def ipc_square_worker(in_q: mp.Queue, out_q: mp.Queue) -> None:
-    """顶层跨进程 Worker：从输入队列取任务，计算后写入输出队列。"""
     while True:
         item = in_q.get()
-        if item is None:  # 跨进程队列使用 None 哨兵通知退出
+        if item is None:
             break
         out_q.put((item, item * item))
 
 
 if __name__ == "__main__":
-    # 显式使用 spawn 上下文，保证 Windows / macOS / Linux 行为严格一致
     ctx = mp.get_context("spawn")
     task_q = ctx.Queue(maxsize=8)
     result_q = ctx.Queue()
@@ -470,46 +477,45 @@ if __name__ == "__main__":
 
     for n in (3, 7, 11):
         task_q.put(n)
-    task_q.put(None)  # 发送结束哨兵
+    task_q.put(None)
 
-    # 注意：先从跨进程 Queue 取完结果，再 proc.join()（若塞入超大对象未读就先 join 会卡住 feeder 线程）
     collected = dict(result_q.get(timeout=5.0) for _ in range(3))
     proc.join(timeout=5.0)
 
-    assert proc.exitcode == 0
-    assert collected == {3: 9, 7: 49, 11: 121}
+    print("exitcode:", proc.exitcode, "collected:", collected)
 ```
 
-### 零拷贝共享内存（`multiprocessing.shared_memory.SharedMemory`）
+输出：
 
-假设你在内存中有一块 **400 MB 的浮点特征矩阵或图像像素缓冲区**，需要让 4 个子进程各自并行处理其中四分之一的切片。如果走 `Queue` 或 `ProcessPoolExecutor.map` 传参，Python 会把这 400 MB 数据 `pickle` 序列化拷贝进管道，再在子进程里反序列化分配新内存——内存瞬间暴涨数倍，CPU 光花在搬运字节上的时间就足以抵消多核并行的全部收益！
+```text
+exitcode: 0 collected: {3: 9, 7: 49, 11: 121}
+```
 
-Python 标准库 **`multiprocessing.shared_memory.SharedMemory`** 直接调用操作系统内核级共享内存（POSIX `shm_open` + `mmap` / Windows Named File Mapping），允许父进程向内核申请一块物理内存页，各子进程仅需传入一个几十字节的字符串名称 `name`，即可在各自进程内通过缓冲区协议（`memoryview`、`array` 或 `numpy.ndarray(..., buffer=shm.buf)`）**零拷贝原地读写同一块物理内存**！
+### 零拷贝共享内存（`SharedMemory`）
 
-!!! danger "共享内存生命周期铁律：`close()` 与 `unlink()` 缺一不可"
+处理数百 MB 的数值矩阵或图像缓冲区时，直接通过 `Queue` 或 `ProcessPoolExecutor.map` 传参会反复触发 `pickle` 拷贝，抵消多核收益。标准库 `multiprocessing.shared_memory.SharedMemory` 封装了操作系统共享内存（POSIX `shm_open` + `mmap` / Windows 命名文件映射）：父进程创建共享内存后，只需向子进程传递很短的名称 `shm.name`，各子进程即可通过 `memoryview`、`array` 或 `numpy.ndarray(..., buffer=shm.buf)` 直接原地读写同一物理内存页。
 
-    操作系统内核的共享内存块独立于单个进程存活！
-    - **所有访问过它的进程（含父进程和每个子进程）**使用完毕后都必须调用 **`shm.close()`** 解除本进程虚拟地址映射；
-    - **创建它的主控父进程**在 `try ... finally` 中还必须且只能调用一次 **`shm.unlink()`** 通知内核彻底销毁该共享内存段（否则即使 Python 进程退出，在 Linux `/dev/shm` 下仍会残留内存泄漏！也可以直接使用 `multiprocessing.managers.SharedMemoryManager` 上下文管理器自动托管销毁）。
+共享内存的生命周期独立于单个进程，必须遵守以下释放规则：
+
+1. 使用 `shm.buf` 派生的任何 `memoryview` 视图（如 `shm.buf.cast("q")`），在关闭前必须先调用 `.release()` 解除引用，否则 `shm.close()` 会抛出 `BufferError`。
+2. **所有打开过该内存块的进程**（包括父进程和每个子进程）退出前都必须调用 `shm.close()` 解除映射。
+3. **创建者进程**还必须在 `finally` 中调用且仅调用一次 `shm.unlink()` 通知内核销毁共享段，避免在 Linux `/dev/shm` 下残留内存泄漏（也可以借助 `multiprocessing.managers.SharedMemoryManager` 上下文管理器统一托管）。
 
 ```python
 import multiprocessing as mp
 from multiprocessing.shared_memory import SharedMemory
 
 
-def scale_slice_inplace(shm_name: str, total_len: int, start: int, end: int, factor: int) -> None:
-    """子进程仅接收轻量字符串 shm_name，零拷贝挂载共享内存并原地修改自己负责的无重叠分片。"""
+def scale_slice_inplace(shm_name: str, start: int, end: int, factor: int) -> None:
     existing_shm = SharedMemory(name=shm_name)
     try:
-        # 将原始字节缓冲区零拷贝映射为 64 位有符号整数视图 ('q' = int64, 每元素 8 字节)
-        int_view = existing_shm.buf.cast("q")
+        int_view = existing_shm.buf.cast("q")  # int64 视图（每元素 8 字节）
         try:
-            assert len(int_view) == total_len
-            # 由于各子进程严格操作互不重叠的 [start, end) 区间，甚至无需跨进程加锁！
+            # 各子进程修改互不重叠的 [start, end) 切片，无需跨进程加锁
             for idx in range(start, end):
                 int_view[idx] *= factor
         finally:
-            int_view.release()  # 必须在 close() 前释放导出的 memoryview 视图引用！
+            int_view.release()
     finally:
         existing_shm.close()
 
@@ -517,52 +523,53 @@ def scale_slice_inplace(shm_name: str, total_len: int, start: int, end: int, fac
 if __name__ == "__main__":
     ctx = mp.get_context("spawn")
     count = 8
-    byte_size = count * 8  # 8 个 int64
-
-    shm = SharedMemory(create=True, size=byte_size)
+    shm = SharedMemory(create=True, size=count * 8)
     try:
-        # 1. 父进程初始化共享内存数据：[0, 1, 2, 3, 4, 5, 6, 7]
         init_view = shm.buf.cast("q")
         for i in range(count):
             init_view[i] = i
         init_view.release()
 
-        # 2. 启动 2 个子进程，零拷贝原地将前半段和后半段分别乘以 10
-        p1 = ctx.Process(target=scale_slice_inplace, args=(shm.name, count, 0, 4, 10))
-        p2 = ctx.Process(target=scale_slice_inplace, args=(shm.name, count, 4, 8, 10))
+        p1 = ctx.Process(target=scale_slice_inplace, args=(shm.name, 0, 4, 10))
+        p2 = ctx.Process(target=scale_slice_inplace, args=(shm.name, 4, 8, 10))
         p1.start()
         p2.start()
         p1.join(timeout=5.0)
         p2.join(timeout=5.0)
 
-        # 3. 父进程直接从同一块物理内存读取并行计算结果
         res_view = shm.buf.cast("q")
         final_values = list(res_view)
         res_view.release()
-        assert final_values == [0, 10, 20, 30, 40, 50, 60, 70]
+        print(final_values)
     finally:
         shm.close()
-        shm.unlink()  # 通知操作系统内核销毁共享内存块，绝不泄漏！
+        shm.unlink()
 ```
 
----
+输出：
 
-## 现代统一高层执行器（`concurrent.futures`）
+```text
+[0, 10, 20, 30, 40, 50, 60, 70]
+```
 
-在 90% 的日常业务开发中，我们**不应该手工 `new Thread()` 或手工 `Process().start()`**——频繁销毁重建线程/进程既浪费系统资源，又难以控制最大并发数与收集返回值异常。
+## 执行器池与 Future 编排 { #concurrentfutures }
 
-标准库 **`concurrent.futures`** 提供了工业级池化抽象：**`ThreadPoolExecutor`**（线程池）与 **`ProcessPoolExecutor`**（进程池）。两者共享完全一致的 `Executor` 与 `Future` 编程接口，只需修改一行类名即可在多线程与多进程间平滑切换！
+日常开发中较少直接手工管理 `Thread` 或 `Process` 列表，更常用 `concurrent.futures` 提供的统一执行器接口：
 
-### 核心编排模式：`submit`、`map`、`as_completed` 与 `wait`
+- **`ThreadPoolExecutor`**：适合 I/O 密集或释放 GIL 的扩展任务；
+- **`ProcessPoolExecutor`**：适合纯 Python CPU 密集型任务；
+- **`InterpreterPoolExecutor`**（Python 3.14 新增，PEP 734）：在单进程内利用多个子解释器（各具独立 GIL）执行可共享或可序列化数据的并行任务，启动成本介于线程与进程之间。
 
-使用 `with ThreadPoolExecutor(max_workers=...) as pool:` 上下文管理器时，离开 `with` 块会自动调用 `pool.shutdown(wait=True)` 等待池内任务安全收尾并回收全部工作线程/进程。其四大核心调度方法对比如下：
+### `ThreadPoolExecutor` 与 `ProcessPoolExecutor` 编排模式
 
-| 调度方式 | 返回值顺序与语义 | 异常处理特征 | 最佳适用场景 |
+用 `with ...PoolExecutor(max_workers=...) as pool:` 管理执行器，退出 `with` 块时会自动调用 `pool.shutdown(wait=True)` 等待池内任务结束并回收工作线程或进程。四种核心调度方式对比如下：
+
+| 调度方式 | 结果交付顺序 | 异常处理方式 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| **`pool.submit(fn, *args)`** | 立即返回代表未来结果的 **`Future` 对象** | 子任务抛出的异常被静默捕获封存在 `Future` 内，直到调用 **`fut.result()`** 时才在主线程重新抛出 | 异构任务编排、需要为每个任务绑定回调或精细取消 |
-| **`pool.map(fn, iter, chunksize=1)`** | 返回惰性迭代器，**严格按输入 `iter` 的原始顺序**产出结果 | 迭代到出错元素的位置时原样抛出子任务异常 | 批量同构数据转换（**注意：`ProcessPoolExecutor.map` 处理上千小任务时务必调大 `chunksize=64` 摊薄 IPC 成本！**） |
-| **`as_completed(fs, timeout=...)`** | **谁先算完先产出谁的 `Future`！** 不受慢任务队头阻塞（Head-of-Line Blocking） | 在循环内对每个刚完成的 `fut` 单独 `try: fut.result() except ...` 隔离故障 | 并发抓取多个响应速度悬殊的 API，边完成边流式落库或更新进度条 |
-| **`wait(fs, return_when=...)`** | 返回 `(done_set, not_done_set)` 二元组 | 支持 `ALL_COMPLETED`、`FIRST_COMPLETED`（竞速对冲请求）或 **`FIRST_EXCEPTION`（一处报错立即止损取消剩余排队任务）** | 超时批次截止线控制、快速失败熔断编排 |
+| `pool.submit(fn, *args)` | 立即返回 `Future` 对象 | 异常暂存在 `Future` 内，调用 `fut.result()` 时重新抛出 | 异构任务编排、绑定回调或单独取消 |
+| `pool.map(fn, iterable, chunksize=1)` | 惰性按输入顺序产出结果 | 迭代到出错项时原样抛出异常 | 同构批量转换（`ProcessPoolExecutor` 面对大量小任务时应调大 `chunksize` 摊薄 IPC 成本） |
+| `as_completed(fs, timeout=...)` | 按完成先后顺序产出 `Future` | 循环中对每个 `fut.result()` 单独 `try/except` 隔离错误 | 响应耗时差异大的并发请求，避免队头阻塞 |
+| `wait(fs, return_when=...)` | 返回 `(done, not_done)` 二元组 | 支持 `ALL_COMPLETED`、`FIRST_COMPLETED` 和 `FIRST_EXCEPTION` | 竞速请求、批次截止时间控制、首个失败即尝试止损 |
 
 ```python
 from concurrent.futures import (
@@ -577,7 +584,6 @@ import time
 
 
 def io_fetch_task(url_id: int, delay: float) -> tuple[int, str]:
-    """模拟耗时悬殊的网络 I/O 请求；url_id == 99 模拟远端报错。"""
     time.sleep(delay)
     if url_id == 99:
         raise ConnectionError(f"upstream {url_id} unreachable")
@@ -585,7 +591,6 @@ def io_fetch_task(url_id: int, delay: float) -> tuple[int, str]:
 
 
 def cpu_count_primes(limit: int) -> int:
-    """顶层纯 Python CPU 计算函数（供 ProcessPoolExecutor 跨进程调用）。"""
     count = 0
     for num in range(2, limit):
         if all(num % d != 0 for d in range(2, int(num**0.5) + 1)):
@@ -594,256 +599,285 @@ def cpu_count_primes(limit: int) -> int:
 
 
 if __name__ == "__main__":
-    # 1. ThreadPoolExecutor + as_completed：慢任务在前 (0.06s)，快任务在后 (0.01s)，验证“谁先完成先消费谁”！
+    # 1. ThreadPoolExecutor + as_completed：按完成顺序消费并隔离单项异常
     completion_order: list[int] = []
     errors: dict[int, str] = {}
     specs = [(1, 0.06), (2, 0.01), (99, 0.02)]
 
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="io-worker") as tpool:
-        # 经典工程模式：用字典 {Future: 原始请求元信息} 反向映射上下文
         fut_to_id = {tpool.submit(io_fetch_task, uid, d): uid for uid, d in specs}
         for fut in as_completed(fut_to_id, timeout=2.0):
             uid = fut_to_id[fut]
             try:
-                _, data = fut.result()
+                _, _data = fut.result()
                 completion_order.append(uid)
             except ConnectionError as exc:
                 errors[uid] = str(exc)
 
-    # 快任务 uid=2 (0.01s) 必定先于慢任务 uid=1 (0.06s) 被消费，且 uid=99 异常被精准隔离！
-    assert completion_order == [2, 1]
-    assert 99 in errors
+    print("completion_order:", completion_order)
+    print("errors:", errors)
 
-    # 2. wait(..., return_when=FIRST_EXCEPTION) + 排队任务取消演示
+    # 2. wait(FIRST_EXCEPTION) + 取消仍在排队的任务
     with ThreadPoolExecutor(max_workers=1) as single_pool:
         f_fail = single_pool.submit(io_fetch_task, 99, 0.005)
-        f_running = single_pool.submit(io_fetch_task, 3, 0.05)  # 紧随 f_fail 被唯一工作线程领走执行
-        f_queued = single_pool.submit(io_fetch_task, 4, 0.05)   # 排在第 3 位，尚在等待队列中未启动
-        done, not_done = wait([f_fail, f_running, f_queued], return_when=FIRST_EXCEPTION)
-        assert f_fail in done
-        # 尚在等待队列中排队的 f_queued 必定可被成功取消！
-        assert f_queued.cancel() is True
+        f_running = single_pool.submit(io_fetch_task, 3, 0.05)
+        f_queued = single_pool.submit(io_fetch_task, 4, 0.05)
+        done, _not_done = wait([f_fail, f_running, f_queued], return_when=FIRST_EXCEPTION)
+        print("failed_in_done:", f_fail in done, "queued_cancelled:", f_queued.cancel())
 
-    # 3. ProcessPoolExecutor + chunksize：无缝切换为多进程池并行执行 CPU 计算
+    # 3. ProcessPoolExecutor + chunksize 并行计算
     ctx = mp.get_context("spawn")
     with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as ppool:
         prime_counts = list(ppool.map(cpu_count_primes, [100, 500, 1000, 2000], chunksize=2))
-    assert prime_counts == [25, 95, 168, 303]
+    print("prime_counts:", prime_counts)
 ```
 
-!!! tip "`Future.cancel()` 的能力边界"
+输出：
 
-    请务必注意：`fut.cancel()` **只能取消仍在执行器等待队列中排队、尚未被工作线程/进程领走执行的任务**（返回 `True`）。一旦某个任务已经进入运行态（`fut.running() == True`），由于操作系统不允许安全地从外部强杀一个正在持锁运行的函数，`fut.cancel()` 将直接返回 `False`！若希望运行中的任务也能响应中止，仍需向任务函数传入 `threading.Event` 在循环内部主动检查退出。
-
----
-
-## 练习与实战
-
-### 练习 1：修复“检查后再操作（Check-Then-Act）”竞态漏洞并实现线程安全限额扣减器
-
-某秒杀库存扣减类最初编写如下：
-
-```python
-class BrokenInventory:
-    def __init__(self, stock: int) -> None:
-        self.stock = stock
-
-    def reserve(self, qty: int) -> bool:
-        if self.stock >= qty:
-            # 一旦在此处发生线程切换，多个线程会同时通过上面的 if 检查，导致库存被扣成负数（超卖）！
-            self.stock -= qty
-            return True
-        return False
+```text
+completion_order: [2, 1]
+errors: {99: 'upstream 99 unreachable'}
+failed_in_done: True queued_cancelled: True
+prime_counts: [25, 95, 168, 303]
 ```
 
-请编写线程安全版本 `SafeInventory`，要求：
-1. 支持 `reserve(qty: int) -> bool`（库存充足时原子扣减并返回 `True`，不足时保持不变并返回 `False`，绝不超卖）；
-2. 支持嵌套调用的批量预占方法 `reserve_bundle(quantities: list[int]) -> bool`：要么列表中的所有数量**全部成功扣减**，要么库存不足以覆盖总和时**一件都不扣**（要求内部复用 `reserve()` 方法且不会发生同一线程自死锁！）；
-3. 启动 30 个并发线程对初始库存为 `100` 的实例各抢购 `10` 件，验证恰好只有 10 个线程成功且最终库存严格为 `0`。
+### `Future.cancel()` 的边界
 
-??? success "点击查看答案与解析"
+`fut.cancel()` 只能取消仍在执行器队列中等待、尚未被工作线程或进程领走执行的任务（返回 `True`）。一旦任务已经进入运行态（`fut.running()` 为 `True`），外部无法安全强杀正在持锁执行的线程函数，`fut.cancel()` 会返回 `False`。如果需要中途停止运行中的任务，应向工作函数传入 `threading.Event`，由任务在循环检查点主动退出。
 
-    **核心思路**：使用可重入锁 **`threading.RLock`** 守护整个库存检查与扣减的临界区。由于 `RLock` 允许同一持有线程嵌套进入，外层 `reserve_bundle()` 先获取锁做总量原子预判，再循环复用内部同样获取 `self._lock` 的 `reserve()` 方法时不会触发自死锁，同时对外屏蔽了其他并发线程的中途插队。
+## 习题
+
+??? question "习题 1：使用 `RLock` 修复库存扣减的竞态条件并支持批量预占"
+
+    下面的库存类存在“检查后再操作（Check-Then-Act）”竞态，并发调用时会导致库存超卖为负数：
 
     ```python
-    import threading
-    import time
-
-    class SafeInventory:
+    class BrokenInventory:
         def __init__(self, stock: int) -> None:
             self.stock = stock
-            self._lock = threading.RLock()
 
         def reserve(self, qty: int) -> bool:
-            if qty <= 0:
-                raise ValueError("qty must be positive")
-            with self._lock:
-                if self.stock >= qty:
-                    time.sleep(0.0002)  # 故意放大竞争窗口以验证锁的严密性
-                    self.stock -= qty
-                    return True
-                return False
-
-        def reserve_bundle(self, quantities: list[int]) -> bool:
-            with self._lock:
-                total_needed = sum(quantities)
-                if self.stock < total_needed:
-                    return False
-                for q in quantities:
-                    # 同一线程嵌套调用同样持 self._lock 的 reserve()，RLock 安全放行！
-                    assert self.reserve(q) is True
+            if self.stock >= qty:
+                self.stock -= qty
                 return True
-
-    inv = SafeInventory(stock=100)
-    outcomes: list[bool] = []
-    out_lock = threading.Lock()
-
-    def buyer_worker() -> None:
-        ok = inv.reserve(10)
-        with out_lock:
-            outcomes.append(ok)
-
-    buyers = [threading.Thread(target=buyer_worker) for _ in range(30)]
-    for b in buyers:
-        b.start()
-    for b in buyers:
-        b.join()
-
-    # 30 人各抢 10 件（共 300 件需求），严格只有 10 人成功，库存精确归零绝无超卖！
-    assert outcomes.count(True) == 10
-    assert outcomes.count(False) == 20
-    assert inv.stock == 0
-
-    # 验证可重入原子包预占
-    inv2 = SafeInventory(stock=25)
-    assert inv2.reserve_bundle([10, 20]) is False and inv2.stock == 25
-    assert inv2.reserve_bundle([10, 15]) is True and inv2.stock == 0
+            return False
     ```
 
-### 练习 2：使用有界队列与 `Queue.shutdown()` 构建带背压的多阶段日志聚合流水线
+    请实现线程安全的 `SafeInventory`：
+    1. `reserve(qty: int) -> bool`：库存充足时原子扣减并返回 `True`，不足时返回 `False`；
+    2. `reserve_bundle(quantities: list[int]) -> bool`：要么列表中的所有数量全部扣减，要么总库存不足时一件不扣，且内部复用 `reserve()` 不发生自死锁；
+    3. 用 30 个并发线程对初始库存 `100` 各抢购 `10` 件，验证成功次数为 `10` 且最终库存为 `0`。
 
-请使用 Python 3.13+ 的 `queue.Queue(maxsize=3)` 与原生 `.shutdown()` 机制，编写函数 `run_pipeline(raw_batches: list[list[int]], num_workers: int = 3) -> dict[str, int]`：
+    ??? note "参考解答"
 
-1. 启动 `len(raw_batches)` 个生产者线程，将各自批次内的整数逐条 `put` 进容量仅为 `3` 的有界队列；
-2. 启动 `num_workers` 个消费者线程，不断从队列取出整数 `x`，忽略负数，对非负数累加计数与平方和，并在捕获 `queue.ShutDown` 时安全退出；
-3. 主线程协调所有生产者结束、调用 `q.shutdown()` 排空存量任务并汇合所有消费者，最终返回 `{"valid_count": ..., "square_sum": ...}`。
+        使用 `threading.RLock` 保护临界区，使 `reserve_bundle()` 持有锁期间可以安全嵌套调用同样请求该锁的 `reserve()`，同时阻止其他线程插队：
 
-??? success "点击查看答案与解析"
+        ```python
+        import threading
+        import time
 
-    **核心思路**：有界队列 `Queue(maxsize=3)` 保证无论上游批次有多大，内存队列最多驻留 3 个待处理元素；所有生产者 `join()` 完毕后只需调用一次 `q.shutdown()`（默认 `immediate=False`），全部消费者就会在把存量元素消费一空后自动收到 `queue.ShutDown` 退出，省去了手工按 `num_workers` 投递哨兵对象的繁琐耦合。
 
-    ```python
-    import queue
-    import threading
+        class SafeInventory:
+            def __init__(self, stock: int) -> None:
+                self.stock = stock
+                self._lock = threading.RLock()
 
-    def run_pipeline(raw_batches: list[list[int]], num_workers: int = 3) -> dict[str, int]:
-        q: queue.Queue[int] = queue.Queue(maxsize=3)
-        stats_lock = threading.Lock()
-        valid_count = 0
-        square_sum = 0
+            def reserve(self, qty: int) -> bool:
+                if qty <= 0:
+                    raise ValueError("qty must be positive")
+                with self._lock:
+                    if self.stock >= qty:
+                        time.sleep(0.0002)
+                        self.stock -= qty
+                        return True
+                    return False
 
-        def produce(batch: list[int]) -> None:
-            for item in batch:
-                q.put(item)
+            def reserve_bundle(self, quantities: list[int]) -> bool:
+                with self._lock:
+                    if self.stock < sum(quantities):
+                        return False
+                    for q in quantities:
+                        self.reserve(q)
+                    return True
 
-        def consume() -> None:
-            nonlocal valid_count, square_sum
-            local_cnt = 0
-            local_sum = 0
-            while True:
-                try:
-                    val = q.get()
-                except queue.ShutDown:
-                    break
-                try:
-                    if val >= 0:
-                        local_cnt += 1
-                        local_sum += val * val
-                finally:
-                    q.task_done()
-            # 线程退出前一次性合并局部累加结果，大幅减少锁竞争频率！
-            with stats_lock:
-                valid_count += local_cnt
-                square_sum += local_sum
 
-        producers = [threading.Thread(target=produce, args=(b,)) for b in raw_batches]
-        workers = [threading.Thread(target=consume) for _ in range(num_workers)]
+        inv = SafeInventory(stock=100)
+        outcomes: list[bool] = []
+        out_lock = threading.Lock()
 
-        for t in producers + workers:
-            t.start()
-        for p in producers:
-            p.join()
 
-        q.shutdown()
-        q.join()
-        for w in workers:
-            w.join()
+        def buyer() -> None:
+            ok = inv.reserve(10)
+            with out_lock:
+                outcomes.append(ok)
 
-        return {"valid_count": valid_count, "square_sum": square_sum}
 
-    batches = [[1, -2, 3, 4], [5, -9, 6], [7, 8, -1, 10]]
-    res = run_pipeline(batches, num_workers=3)
-    expected_nums = [x for b in batches for x in b if x >= 0]
-    assert res == {
-        "valid_count": len(expected_nums),
-        "square_sum": sum(x * x for x in expected_nums),
-    }
-    ```
+        buyers = [threading.Thread(target=buyer) for _ in range(30)]
+        for b in buyers:
+            b.start()
+        for b in buyers:
+            b.join()
 
-### 练习 3：基于 `ProcessPoolExecutor` 与 `SharedMemory` 实现并行直方图统计
+        print("ok:", outcomes.count(True), "fail:", outcomes.count(False), "stock:", inv.stock)
 
-给定一段长度为 `N` 的无符号字节数据（`bytes`，每个字节取值 `0 ~ 255`），请结合 `SharedMemory`（避免把大字节串重复 `pickle` 传给每个子进程）与 `ProcessPoolExecutor`，实现并行字节频次统计：
+        inv2 = SafeInventory(stock=25)
+        print("bundle 1:", inv2.reserve_bundle([10, 20]), "stock:", inv2.stock)
+        print("bundle 2:", inv2.reserve_bundle([10, 15]), "stock:", inv2.stock)
+        ```
 
-1. 定义模块顶层函数 `partial_byte_histogram(shm_name: str, start: int, end: int) -> list[int]`：子进程通过 `shm_name` 零拷贝挂载共享内存，仅扫描 `[start, end)` 分片并返回长度为 `256` 的局部频次列表；
-2. 定义调度函数 `parallel_histogram(data: bytes, workers: int = 2) -> list[int]`：在 `try ... finally` 中创建 `SharedMemory` 写入 `data`，按 `workers` 切分无重叠区间提交给 `ProcessPoolExecutor(mp_context=mp.get_context("spawn"))`，汇总各分片频次列表，并确保退出时完整执行 `close()` 与 `unlink()`。
+        输出：
 
-??? success "点击查看答案与解析"
+        ```text
+        ok: 10 fail: 20 stock: 0
+        bundle 1: False stock: 25
+        bundle 2: True stock: 0
+        ```
 
-    **核心思路**：遵循 **Map-Reduce 数据并行模式**——输入大数组放入 `SharedMemory` 实现跨进程零拷贝只读共享（只传递字符串 `shm_name` 与整数区间坐标 `(start, end)`），输出则是极轻量级的 256 个整数组成的局部计数桶，最后在父进程加总归约，既彻底免除了大块输入 `pickle` 复制，又无需在共享内存上加跨进程互斥锁！
+??? question "习题 2：使用有界队列与 `Queue.shutdown()` 实现带背压的数据聚合流水线"
 
-    ```python
-    from concurrent.futures import ProcessPoolExecutor
-    import multiprocessing as mp
-    from multiprocessing.shared_memory import SharedMemory
+    基于 Python 3.13+ 的 `queue.Queue(maxsize=3)` 与 `shutdown()`，编写 `run_pipeline(raw_batches: list[list[int]], num_workers: int = 3) -> dict[str, int]`：
 
-    def partial_byte_histogram(shm_name: str, start: int, end: int) -> list[int]:
-        shm = SharedMemory(name=shm_name)
-        try:
-            counts = [0] * 256
-            buf = shm.buf
-            for idx in range(start, end):
-                counts[buf[idx]] += 1
-            return counts
-        finally:
-            shm.close()
+    1. 为每个输入批次启动一个生产者线程，将整数逐条放入容量为 `3` 的有界队列；
+    2. 启动 `num_workers` 个消费者线程，忽略负数，累加非负数的个数和平方和，并在捕获 `queue.ShutDown` 时退出；
+    3. 所有生产者结束后调用 `q.shutdown()` 与 `q.join()`，最终返回 `{"valid_count": ..., "square_sum": ...}`。
 
-    def parallel_histogram(data: bytes, workers: int = 2) -> list[int]:
-        if not data:
-            return [0] * 256
-        n = len(data)
-        shm = SharedMemory(create=True, size=n)
-        try:
-            shm.buf[:n] = data
-            step = (n + workers - 1) // workers
-            ranges = [(i, min(i + step, n)) for i in range(0, n, step)]
+    ??? note "参考解答"
 
-            total = [0] * 256
-            ctx = mp.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-                futures = [pool.submit(partial_byte_histogram, shm.name, s, e) for s, e in ranges]
-                for fut in futures:
-                    part = fut.result(timeout=5.0)
-                    for byte_val, c in enumerate(part):
-                        total[byte_val] += c
-            return total
-        finally:
-            shm.close()
-            shm.unlink()
+        消费者线程先在局部变量中累计，退出前再加锁合并到全局统计，减少锁竞争；`q.shutdown()` 会在队列排空后统一向所有消费者抛出 `queue.ShutDown`：
 
-    if __name__ == "__main__":
-        sample = (b"kosmigen_python_314_shared_memory!" * 500)
-        hist = parallel_histogram(sample, workers=2)
-        assert sum(hist) == len(sample)
-        assert hist[ord("p")] == sample.count(b"p")
-        assert hist[ord("!")] == 500
-    ```
+        ```python
+        import queue
+        import threading
+
+
+        def run_pipeline(raw_batches: list[list[int]], num_workers: int = 3) -> dict[str, int]:
+            q: queue.Queue[int] = queue.Queue(maxsize=3)
+            stats_lock = threading.Lock()
+            valid_count = 0
+            square_sum = 0
+
+            def produce(batch: list[int]) -> None:
+                for item in batch:
+                    q.put(item)
+
+            def consume() -> None:
+                nonlocal valid_count, square_sum
+                local_cnt = 0
+                local_sum = 0
+                while True:
+                    try:
+                        val = q.get()
+                    except queue.ShutDown:
+                        break
+                    try:
+                        if val >= 0:
+                            local_cnt += 1
+                            local_sum += val * val
+                    finally:
+                        q.task_done()
+                with stats_lock:
+                    valid_count += local_cnt
+                    square_sum += local_sum
+
+            producers = [threading.Thread(target=produce, args=(b,)) for b in raw_batches]
+            workers = [threading.Thread(target=consume) for _ in range(num_workers)]
+
+            for t in producers + workers:
+                t.start()
+            for p in producers:
+                p.join()
+
+            q.shutdown()
+            q.join()
+            for w in workers:
+                w.join()
+
+            return {"valid_count": valid_count, "square_sum": square_sum}
+
+
+        batches = [[1, -2, 3, 4], [5, -9, 6], [7, 8, -1, 10]]
+        print(run_pipeline(batches, num_workers=3))
+        ```
+
+        输出：
+
+        ```text
+        {'valid_count': 8, 'square_sum': 300}
+        ```
+
+??? question "习题 3：结合 `ProcessPoolExecutor` 与 `SharedMemory` 实现并行字节频次统计"
+
+    给定一段字节串 `data: bytes`（每字节取值 `0 ~ 255`），结合 `SharedMemory` 与 `ProcessPoolExecutor` 实现并行字节频次统计：
+
+    1. 顶层函数 `partial_byte_histogram(shm_name: str, start: int, end: int) -> list[int]`：子进程挂载共享内存，统计 `[start, end)` 区间内各字节出现次数并返回长度为 `256` 的列表；
+    2. 调度函数 `parallel_histogram(data: bytes, workers: int = 2) -> list[int]`：写入共享内存，将索引区间切分提交给 `ProcessPoolExecutor(mp_context=mp.get_context("spawn"))`，汇总结果并在 `finally` 中调用 `close()` 与 `unlink()`。
+
+    ??? note "参考解答"
+
+        大块输入只读共享，子进程只传轻量字符串名称与切片坐标，仅返回 256 个整数的局部计数结果，避免大块数据反复序列化，也不需要跨进程锁：
+
+        ```python
+        from concurrent.futures import ProcessPoolExecutor
+        import multiprocessing as mp
+        from multiprocessing.shared_memory import SharedMemory
+
+
+        def partial_byte_histogram(shm_name: str, start: int, end: int) -> list[int]:
+            shm = SharedMemory(name=shm_name)
+            try:
+                counts = [0] * 256
+                buf = shm.buf
+                for idx in range(start, end):
+                    counts[buf[idx]] += 1
+                return counts
+            finally:
+                shm.close()
+
+
+        def parallel_histogram(data: bytes, workers: int = 2) -> list[int]:
+            if not data:
+                return [0] * 256
+            n = len(data)
+            shm = SharedMemory(create=True, size=n)
+            try:
+                shm.buf[:n] = data
+                step = (n + workers - 1) // workers
+                ranges = [(i, min(i + step, n)) for i in range(0, n, step)]
+
+                total = [0] * 256
+                ctx = mp.get_context("spawn")
+                with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+                    futures = [
+                        pool.submit(partial_byte_histogram, shm.name, s, e)
+                        for s, e in ranges
+                    ]
+                    for fut in futures:
+                        part = fut.result(timeout=5.0)
+                        for byte_val, count in enumerate(part):
+                            total[byte_val] += count
+                return total
+            finally:
+                shm.close()
+                shm.unlink()
+
+
+        if __name__ == "__main__":
+            sample = b"python_314_shared_memory!" * 500
+            hist = parallel_histogram(sample, workers=2)
+            print("total:", sum(hist), "p:", hist[ord("p")], "!:", hist[ord("!")])
+        ```
+
+        输出：
+
+        ```text
+        total: 12500 p: 500 !: 500
+        ```
+
+## 参考资料
+
+- [Python 官方文档：`threading` — 基于线程的并行](https://docs.python.org/3/library/threading.html)
+- [Python 官方文档：`queue` — 同步队列类](https://docs.python.org/3/library/queue.html)
+- [Python 官方文档：`multiprocessing` — 基于进程的并行](https://docs.python.org/3/library/multiprocessing.html)
+- [Python 官方文档：`multiprocessing.shared_memory` — 跨进程共享内存](https://docs.python.org/3/library/multiprocessing.shared_memory.html)
+- [Python 官方文档：`concurrent.futures` — 启动并行任务](https://docs.python.org/3/library/concurrent.futures.html)
+- [PEP 703 — Making the Global Interpreter Lock Optional in CPython](https://peps.python.org/pep-0703/)（与 [PEP 779](https://peps.python.org/pep-0779/)）

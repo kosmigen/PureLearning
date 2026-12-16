@@ -1,10 +1,11 @@
 icon: lucide/activity
 
 nav:
-  - overview.md
-  - 01-bytecode-and-vm.md
-  - 02-memory-and-gc.md
-  - 03-gil-and-free-threading.md
-  - 04-jit-and-tier2-optimizer.md
-  - 05-complexity-and-data-layout.md
-  - 06-native-extensions-and-pyo3.md
+  - Python 与 CPython: overview.md
+  - 抽象语法树: syntax-tree.md
+  - 字节码与虚拟机: 01-bytecode-and-vm.md
+  - 内存管理与垃圾回收: 02-memory-and-gc.md
+  - GIL 与自由线程: 03-gil-and-free-threading.md
+  - JIT 与解释器优化: 04-jit-and-tier2-optimizer.md
+  - 复杂度与内存布局: 05-complexity-and-data-layout.md
+  - 原生扩展与 PyO3: 06-native-extensions-and-pyo3.md

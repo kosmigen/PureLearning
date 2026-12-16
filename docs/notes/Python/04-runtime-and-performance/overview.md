@@ -1,137 +1,195 @@
-# 本章导读：CPython 解释器内核与系统级性能工程
+# Python 与 CPython
 
-很多开发者对 Python 性能的印象还停留在“Python 慢、有 GIL、想快就换语言”的刻板印象里。但在 Python 3.11–3.14 连续多个版本的底层架构革命之后——包括 **PEP 659 自适应特化解释器**、**PEP 683 不朽对象**、**PEP 703 / 779 自由线程（Free-Threading）**、**PEP 734 并发子解释器** 与 **PEP 744 Copy-and-Patch JIT**——现代 CPython 正在发生建构以来最深刻的运行时演进。
+Python 语言规范约定程序应当表现出什么语义，CPython 则是实现这套规范的参考解释器。本文梳理语言规范与运行时实现的边界、性能实验的环境记录与基准方法，并给出本栏目各底层专题的排查索引。示例基于 CPython 3.14（主要机制对照 Python 3.12–3.14）。
 
-本章 **解释器与性能（Runtime & Performance）** 将掀开 CPython 的引擎盖，从字节码与虚拟机出发，穿过内存分配器、垃圾回收、并发锁模型与 JIT 优化层，最终落回到算法数据布局与 Rust / PyO3 原生扩展加速，帮助你建立**可验证、可量化、直达底层机理**的性能工程思维。
+## 语言规范与实现细节
 
----
+阅读运行时与性能相关文档时，需要先分清哪些行为由 Python 语言本身保证，哪些只是某个解释器版本的实现细节：
 
-## CPython 运行时架构全景
+| 归属层次 | 典型行为 | 工程处理原则 |
+| :--- | :--- | :--- |
+| **Python 语言规范** | `==` 与 `is` 的语义区别、词法作用域判定、异常传播规则、迭代器与上下文管理协议 | 业务逻辑可以直接依赖，跨解释器与版本保持兼容 |
+| **CPython 实现细节** | 小整数池与字符串驻留范围、某行代码编译出几条字节码、对象浅层字节数、引用计数何时归零、循环 GC 代数与默认阈值、GIL 与实验性 JIT 构建选项 | 只能用于性能分析与排障，不应写成业务逻辑前提 |
 
-一段 Python 源码在机器上真正跑起来，要依次穿越**编译前端 → 字节码与优化器 → 内存与对象子系统 → 并发执行模型 → 原生扩展边界**五层架构：
+在同一个 Python 语法版本下，不同解释器或构建变体的运行时表现也可能差异显著：
 
-```mermaid
-flowchart TB
-    Src["Python 源码 (.py)"] --> Front["编译前端\n词法分析 -> PEG 解析 -> AST -> 字节码编译器"]
-    Front --> VM["执行引擎\nTier 1 自适应特化解释器 (PEP 659)\n-> Tier 2 微操作与 Copy-and-Patch JIT (PEP 744)"]
-    VM <--> Mem["内存与对象子系统\nPyObject 头部 / PyMalloc 内存池 / 引用计数 + 循环 GC"]
-    VM <--> Conc["并发执行层\n传统 GIL / 自由线程 Free-Threading (PEP 703) / 子解释器 (PEP 734)"]
-    VM <--> Native["原生扩展边界 (FFI / C-API)\nBuffer Protocol / ctypes / cffi / Cython / Rust PyO3"]
+- **标准 CPython**：带 GIL 的默认构建，采用引用计数加分代循环回收、PEP 659 自适应特化解释器（3.11+）以及可选的实验性 Tier 2 JIT（3.13+）。
+- **自由线程 CPython（`3.13t` / `3.14t`）**：按 PEP 703 禁用全局解释器锁（`Py_GIL_DISABLED`），改用 `mimalloc`、偏置引用计数与按对象细粒度锁支持多核并行。
+- **PyPy 等替代实现**：采用追踪 JIT 与纯追踪式垃圾回收，没有确定性的引用计数即时销毁行为，对象的释放时机和内存占用曲线与 CPython 不同。
+
+## 记录实验环境
+
+不同机器架构、解释器版本和编译选项会直接影响字节码、对象大小与基准耗时。开展任何对比测量前，先把运行环境信息输出并随结果一起保存：
+
+```python
+import platform
+import struct
+import sys
+import sysconfig
+
+print("实现与版本:", platform.python_implementation(), platform.python_version())
+print("CPU 架构  :", platform.machine(), f"({struct.calcsize('P') * 8}-bit)")
+print("自由线程构建:", bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
+
+gil = getattr(sys, "_is_gil_enabled", None)
+print("当前 GIL  :", gil() if callable(gil) else "无此探测接口")
+
+jit = getattr(sys, "_jit", None)
+print("JIT 已启用:", jit.is_enabled() if jit is not None else "无此探测接口")
 ```
 
----
+这段脚本不预设固定输出。版本较早的解释器缺少 `_is_gil_enabled` 或 `_jit` 接口，不能直接解读为对应功能处于关闭状态。在自由线程构建中，导入尚未声明支持无 GIL 的原生 C 扩展时，运行时可能会动态重新启用 GIL，因此涉及第三方扩展的测试应在导入扩展之后再复核一次状态。
 
-## 性能优化的五级阶梯（不要一开始就写 C / Rust）
+## 先验证结果，再测量时间
 
-面对一个运行缓慢的 Python 程序，90% 的真实性能瓶颈根本不需要重写成 C 或 Rust。遵循**从高杠杆到低杠杆、从低改造成本到高改造成本**的五级优化阶梯，往往能用 10% 的改动拿到 100 倍的收益：
+性能对比容易犯两类错误：一是改写后的实现结果并不等价，二是把一次性预处理成本与单次查询成本混为一谈。
 
-| 优化层级 | 核心手段 | 典型加速倍数 | 维护与改造成本 |
-| :--- | :--- | :--- | :--- |
-| **L1：算法与数据结构** | 消除隐式 `O(n^2)` 嵌套查找（`list` 换 `set`/`dict`）、`bisect`/`heapq`、缓存去重 | `10x ~ 10,000x` | **极低**（纯 Python 代码重构） |
-| **L2：消除解释器逐项循环** | 把循环推入 C 实现的内置函数（`sum`/`join`/`sorted`/`itertools`）、批量 SQL/I/O、避免高频属性查找 | `2x ~ 20x` | **低**（Pythonic 习惯优化） |
-| **L3：数据布局与向量化** | `__slots__` 瘦身、`array`/`memoryview` 零拷贝、NumPy / Polars / DuckDB 列式向量化 | `10x ~ 200x` | **中低**（调整数据结构或引入列式引擎） |
-| **L4：运行时与多核并行** | 升级现代 CPython（3.12–3.14）、多进程 / 子解释器 / 自由线程构建（`python3.14t`）、JIT / PyPy | `2x ~ CPU 核数倍` | **中**（并发模型与部署调整） |
-| **L5：热点函数下沉原生扩展** | 仅把占比 80% 以上的纯计算热点用 **Rust (PyO3 + maturin)** 或 Cython 封装为原生扩展并释放 GIL | `20x ~ 500x` | **较高**（多语言构建与跨平台 wheel 分发） |
+以“把列表换成集合做成员检查是否更快”为例，至少存在三种需要分开衡量的工作：直接在列表中线性查找、每次重新建集合后再查找、复用已经建好的集合索引。
 
-!!! warning "性能工程第一铁律"
+```python
+from timeit import repeat
 
-    **永远不要在没有量化数据的前提下做微观优化！** 先利用第三章 [调试排错与性能剖析工作流](../03-engineering/09-debugging-and-profiling.md) 中的 `cProfile`、`timeit` 与 `tracemalloc` 找准真正的瓶颈函数与内存热点，再对照本章五级阶梯选择收益最高的一层下手。
-
----
-
-## 本章知识图谱与阅读路线
-
-本章由浅入深分为 6 篇深度专题：
-
-1. **[01 CPython 编译管线、字节码与虚拟机](01-bytecode-and-vm.md)**：从源码到 AST、`Code Object` 与栈帧（Frame），用 `dis` 读懂现代 Python 3.12–3.14 字节码与自适应指令。
-2. **[02 对象内存布局、引用计数与垃圾回收](02-memory-and-gc.md)**：`PyObject` 结构体、`PyMalloc` 三级内存池、小整数与不朽对象（PEP 683）、引用计数、循环 GC 与 `weakref` 破环实验。
-3. **[03 GIL 演进、自由线程与子解释器](03-gil-and-free-threading.md)**：彻底讲清 GIL 的成因与释放机制、Python 3.13/3.14 Free-Threading（PEP 703/779）偏向引用计数与细粒度对象锁，以及 PEP 734 并发子解释器。
-4. **[04 自适应特化、微操作与 CPython JIT](04-jit-and-tier2-optimizer.md)**：PEP 659 内联缓存与指令特化、Tier 2 微操作（uops）轨迹优化、PEP 744 Copy-and-Patch JIT 原理，以及与 PyPy / GraalPy 的架构对比。
-5. **[05 算法复杂度、内存局部性与 Pythonic 性能优化](05-complexity-and-data-layout.md)**：容器时间复杂度与扩容、缓存局部性、`__slots__` / `array` / `memoryview` 零拷贝缓冲协议，以及字节码级循环开销消除实测。
-6. **[06 原生扩展、FFI 与 Rust/PyO3 加速](06-native-extensions-and-pyo3.md)**：`ctypes` / `cffi`、`Cython` 与现代首选 **Rust + PyO3 + maturin** 选型，释放 GIL 实现多核原生计算及 `abi3` 跨版本分发。
-
----
-
-## 练习与实战
-
-### 练习 1：探测当前运行时的完整身份档案
-
-编写一段仅依赖标准库的 Python 脚本，输出当前运行时的核心特征：解释器实现名称（`sys.implementation.name`）、版本号、指针位宽（32 位 vs 64 位）、当前是否启用了 GIL（兼容 Python 3.13+ 的 `sys._is_gil_enabled()`），以及一个普通整数、空列表、空字典分别占用的浅层内存字节数（`sys.getsizeof`）。
-
-??? success "点击查看答案与解析"
-
-    不同版本与构建变体（标准 CPython vs 自由线程 `3.14t` vs PyPy）的运行时行为差异很大，做任何性能压测前都应把运行时档案记录进实验日志：
-
-    ```python
-    import platform
-    import struct
-    import sys
+items = list(range(10_000))
+queries = [0, 4999, 9999, -1] * 10
+index = set(items)
 
 
-    def collect_runtime_profile() -> dict[str, object]:
-        gil_checker = getattr(sys, "_is_gil_enabled", None)
-        gil_enabled = gil_checker() if callable(gil_checker) else True
-        return {
-            "implementation": sys.implementation.name,
-            "python_version": platform.python_version(),
-            "pointer_bits": struct.calcsize("P") * 8,
-            "gil_enabled": gil_enabled,
-            "sizeof_int_0": sys.getsizeof(0),
-            "sizeof_empty_list": sys.getsizeof([]),
-            "sizeof_empty_dict": sys.getsizeof({}),
-        }
+def query(data):
+    return [q in data for q in queries]
 
 
-    profile = collect_runtime_profile()
-    assert profile["pointer_bits"] in (32, 64)
-    assert isinstance(profile["gil_enabled"], bool)
-    assert profile["sizeof_empty_dict"] >= profile["sizeof_empty_list"] > 0
-    for k, v in profile.items():
-        print(f"{k:<20}: {v}")
-    ```
+baseline = query(items)
+cases = {
+    "列表线性查找": lambda: query(items),
+    "现建集合再查": lambda: query(set(items)),
+    "查询已有索引": lambda: query(index),
+}
 
-### 练习 2：直观验证 L1 算法优化远胜微观语法技巧
+for name, run in cases.items():
+    matched = run() == baseline
+    samples = repeat(run, number=10, repeat=5)
+    ms_per_run = [round(t * 1000 / 10, 4) for t in samples]
+    print(f"{name} | 结果一致={matched} | 单次耗时(ms)={ms_per_run}")
+```
 
-假设需要在 `50,000` 个用户 ID 集合中批量检查 `2,000` 个待测 ID 是否命中：
-1. 对比方案 A（直接在 `list` 上做 `uid in valid_list`）与方案 B（先转为 `set` 再做 `uid in valid_set`）；
-2. 用 `time.perf_counter()` 测量两者耗时并断言结果完全一致、方案 B 显著快于方案 A。
+每一行打印 5 组重复测量的结果，单位为一次完整查询任务的毫秒数。这里同时核对了输出与基线一致，再比较时间分布（通常重点关注中位数或最小值，减少后台调度噪声干扰）。
 
-??? success "点击查看答案与解析"
+如果把 `queries` 改为 `[0]`（单次查询且首个元素即命中），“列表线性查找”耗时最低，因为建立 `set(items)` 本身需要遍历全部元素做哈希，耗时为 `O(N)`；如果查询数量增加、频繁查找不存在的元素，或者索引能跨多次请求复用，“查询已有索引”就会呈现数量级优势。选哪种结构取决于查询规模、命中分布以及索引生命周期。
 
-    方案 A 的总体时间复杂度是 `O(N * M)`（`50,000 * 2,000 = 1e8` 次线性扫描比较），而方案 B 构建哈希表加查询仅需 `O(N + M)`，加速比轻松超过数十倍甚至上百倍：
+## 先剖析热点，再决定优化层次
 
-    ```python
-    import time
+定位慢程序时，通常按收益从高到低的顺序逐层检查：
 
-    valid_list = list(range(50_000))
-    queries = list(range(48_000, 50_000))
+1. **算法复杂度与数据结构**：消除嵌套扫描、`O(N^2)` 拼接或无索引查找，往往能带来数量级改善。
+2. **内存分配与数据布局**：减少冗余对象创建、深拷贝与跨层序列化，使用紧凑容器降低缓存未命中。
+3. **I/O 与并发模型**：将串行网络/数据库请求改为批量查询、异步 I/O，或对 CPU 密集任务采用多进程/自由线程并行。
+4. **解释器热点与原生扩展**：在确认核心计算纯属 CPU 瓶颈后，再针对热点函数做局部变量绑定、利用特化/JIT 或迁移到 C/Rust 扩展。
 
-    t0 = time.perf_counter()
-    hits_list = [q for q in queries if q in valid_list]
-    t_list = time.perf_counter() - t0
+端到端加速上限受 **Amdahl 定律** 制约：如果一个接口 80% 的时间花在数据库或网络等待上，即使把剩下 20% 的纯 Python 代码提速 100 倍，整体耗时也最多减少不到 20%。还不清楚时间花在哪里时，先用[性能分析工具](../03-engineering/09-debugging-and-profiling.md)获取调用次数与累计耗时，再把原程序、测试样本与结果校验保留在一起做同口径复测。
 
-    t1 = time.perf_counter()
-    valid_set = set(valid_list)
-    hits_set = [q for q in queries if q in valid_set]
-    t_set = time.perf_counter() - t1
+## 根据现象选择检查层次
 
-    assert hits_list == hits_set
-    assert t_set < t_list
-    print(f"list 扫描: {t_list * 1000:.2f} ms | set 哈希查询: {t_set * 1000:.2f} ms | 加速比: {t_list / t_set:.1f}x")
-    ```
+下表将日常排查中常见的运行时与性能现象映射到对应的底层专题：
 
-### 练习 3：为什么不应该把所有函数都“提前用 Rust 重写”？
+| 发现的现象 | 可先验证的猜想 | 对应专题 |
+| :--- | :--- | :--- |
+| 输入扩大十倍，耗时增加近百倍 | 存在重复线性扫描、嵌套遍历或低效数据布局 | [算法与数据布局](05-complexity-and-data-layout.md) |
+| 重复请求后内存或对象数持续增长 | 缓存、闭包、回调或引用环仍然持有强引用 | [内存与循环回收](02-memory-and-gc.md) |
+| 增加线程数后 CPU 吞吐没有提升 | 主要耗时在 Python 字节码计算或 GIL/锁竞争 | [GIL 与并行](03-gil-and-free-threading.md) |
+| 想弄清某一行代码如何解析和执行 | 源码的语法结构、求值次序与编译产物 | [语法树](syntax-tree.md) · [字节码](01-bytecode-and-vm.md) |
+| 运行一段时间后单次耗时发生变化 | 预热、内联缓存、自适应特化或 Tier 2 优化 | [特化与 JIT](04-jit-and-tier2-optimizer.md) |
+| 已定位到一段稳定的纯计算热点 | 批量迁移到原生代码后能否摊薄边界转换成本 | [原生扩展](06-native-extensions-and-pyo3.md) |
 
-假设某个数据处理接口总耗时 `120 ms`，经 `cProfile` 剖析发现：数据库查询占 `92 ms`、JSON 序列化占 `18 ms`、业务逻辑纯 Python 计算占 `10 ms`。根据 **Amdahl 定律（阿姆达尔定律）**，如果花两周时间用 Rust 把这 `10 ms` 的纯 Python 计算加速 `100` 倍（压到 `0.1 ms`），整个接口最终能提速多少？由此得出什么性能工程结论？
+## 习题
 
-??? success "点击查看答案与解析"
+??? question "习题 1：采集当前运行时的环境档案"
 
-    按 Amdahl 定律计算总耗时：
+    编写一个仅依赖标准库的函数 `collect_runtime_profile()`，返回包含以下字段的字典并逐行打印：解释器实现名称（`sys.implementation.name`）、Python 版本号、指针位宽（32 位或 64 位）、当前是否启用了 GIL（兼容 Python 3.13+ 的 `sys._is_gil_enabled()`），以及整数 `0`、空列表 `[]`、空字典 `{}` 的浅层字节数（`sys.getsizeof`）。
 
-    - 优化前总耗时：`92 + 18 + 10 = 120 ms`
-    - 即使把 `10 ms` 的计算部分压缩到接近 `0`（`0.1 ms`），优化后总耗时仍为 `92 + 18 + 0.1 = 110.1 ms`
-    - 整体加速比仅为 `120 / 110.1 ≈ 1.09x`（仅提速不到 **9%**！）
+    ??? note "参考解答"
 
-    **工程结论**：
-    1. 系统端到端加速比的上限永远受限于**未优化部分（尤其是慢 I/O、串行数据库查询、网络往返）的占比**；
-    2. 在本例中，真正该下手的是占 `77%` 的数据库查询（加索引、减少 N+1 查询、加缓存或并发查询），而不是急于引入跨语言原生扩展增加构建与维护复杂度。
+        不同版本和构建变体（标准 CPython、自由线程 `3.14t`、PyPy）的底层行为差异较大，性能实验开始前应把运行时特征写入日志：
+
+        ```python
+        import platform
+        import struct
+        import sys
+
+
+        def collect_runtime_profile() -> dict[str, object]:
+            gil_checker = getattr(sys, "_is_gil_enabled", None)
+            gil_enabled = gil_checker() if callable(gil_checker) else True
+            return {
+                "implementation": sys.implementation.name,
+                "python_version": platform.python_version(),
+                "pointer_bits": struct.calcsize("P") * 8,
+                "gil_enabled": gil_enabled,
+                "sizeof_int_0": sys.getsizeof(0),
+                "sizeof_empty_list": sys.getsizeof([]),
+                "sizeof_empty_dict": sys.getsizeof({}),
+            }
+
+
+        profile = collect_runtime_profile()
+        for key, value in profile.items():
+            print(f"{key:<20}: {value}")
+        ```
+
+        在 64 位 CPython 3.14 标准构建下，`pointer_bits` 为 `64`，`gil_enabled` 为 `True`，`0`、`[]`、`{}` 的浅层字节数分别为 `28`、`56`、`64`。
+
+??? question "习题 2：对比线性查找与哈希查找的复杂度和建表权衡"
+
+    在 `50,000` 个用户 ID 中批量检查 `2,000` 个位于尾部区域的待测 ID 是否命中：
+
+    1. 编写代码对比方案 A（直接在 `list` 上执行 `q in valid_list`）与方案 B（先转成 `set` 再执行 `q in valid_set`）的耗时与结果一致性；
+    2. 如果把待测 ID 缩减为只有 1 个（且大概率不在列表末尾），结论会怎么变化？为什么？
+
+    ??? note "参考解答"
+
+        批量查询时，方案 A 的时间复杂度为 `O(N * M)`，方案 B 建表加查询合计为 `O(N + M)`，两者耗时相差数十到上百倍：
+
+        ```python
+        import time
+
+        valid_list = list(range(50_000))
+        queries = list(range(48_000, 50_000))
+
+        t0 = time.perf_counter()
+        hits_list = [q for q in queries if q in valid_list]
+        t_list = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        valid_set = set(valid_list)
+        hits_set = [q for q in queries if q in valid_set]
+        t_set = time.perf_counter() - t1
+
+        print(f"结果一致: {hits_list == hits_set}")
+        print(
+            f"list 扫描: {t_list * 1000:.2f} ms | "
+            f"set 建表+查询: {t_set * 1000:.2f} ms | "
+            f"加速比: {t_list / t_set:.1f}x"
+        )
+        ```
+
+        当待测 ID 只有 1 个且索引不会被后续复用时，方案 B 仍必须完整扫描全部 `50,000` 个元素并计算哈希来构建 `set`，其常数开销高于一次列表线性扫描，此时直接查 `list` 往往更快。只有当查询次数足够多或集合可以被多次复用时，建表开销才会被有效摊薄。
+
+??? question "习题 3：用 Amdahl 定律评估局部原生重写的收益"
+
+    某个数据处理接口端到端耗时 `120 ms`，经 `cProfile` 分析后拆解如下：数据库查询占 `92 ms`，JSON 序列化占 `18 ms`，业务逻辑纯 Python 计算占 `10 ms`。如果用 Rust 将这 `10 ms` 的纯 Python 计算加速 `100` 倍（降至 `0.1 ms`），整个接口最终耗时与整体加速比分别是多少？据此应优先优化哪一部分？
+
+    ??? note "参考解答"
+
+        按 Amdahl 定律计算总耗时：
+
+        - 优化前总耗时：`92 + 18 + 10 = 120 ms`
+        - 计算部分压至 `0.1 ms` 后，总耗时为 `92 + 18 + 0.1 = 110.1 ms`
+        - 整体加速比为 `120 / 110.1 ≈ 1.09x`（总耗时仅减少约 8.25%）
+
+        因此不应优先把这 `10 ms` 迁移到原生扩展。真正占据 76.7% 耗时的数据库查询才是首要瓶颈，应先排查 SQL 索引、N+1 查询、连接池等待或结果缓存，待 I/O 瓶颈解决后再重新剖析 CPU 占比。
+
+## 参考资料
+
+- [Python 官方文档：`sys` — 系统相关的参数与函数](https://docs.python.org/3/library/sys.html)
+- [Python 官方文档：`sysconfig` — 访问 Python 配置信息](https://docs.python.org/3/library/sysconfig.html)
+- [Python 官方文档：`timeit` — 测量小段代码执行时间](https://docs.python.org/3/library/timeit.html)
+- [PEP 703 — Making the Global Interpreter Lock Optional in CPython](https://peps.python.org/pep-0703/)
