@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="516" viewBox="0 0 640 516" role="img" aria-labelledby="title desc">
+<title id="title">从路网关系到事件记录</title>
+<desc id="desc">选读论文时间线。2018 年至 2023 年列举时空预测模型，2025 年列出事件数据集，2026 年列出事故引导模型。</desc>
+
+<rect width="640" height="516" rx="15" fill="#f7f9fc"/>
+<g font-family="Arial, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" stroke-linejoin="round">
+<line x1="121" y1="47" x2="121" y2="465" stroke="#bacbdc" stroke-width="3" />
+<circle cx="121" cy="51" r="13" fill="white"/>
+<circle cx="121" cy="51" r="8" fill="#1956a7"/>
+<text x="101" y="58" font-size="19" fill="#1956a7" font-weight="700" text-anchor="end">2018</text>
+<text x="151" y="48" font-size="22" fill="#182f45" font-weight="700" text-anchor="start">DCRNN · STGCN</text>
+<text x="151" y="81" font-size="20" fill="#4b6075" font-weight="500" text-anchor="start">怎么同时利用路网和历史观测？</text>
+<line x1="151" y1="110" x2="604" y2="110" stroke="#d7e1ea" stroke-width="1.4" />
+<circle cx="121" cy="151" r="13" fill="white"/>
+<circle cx="121" cy="151" r="8" fill="#1956a7"/>
+<text x="101" y="158" font-size="19" fill="#1956a7" font-weight="700" text-anchor="end">2019–20</text>
+<text x="151" y="148" font-size="22" fill="#182f45" font-weight="700" text-anchor="start">Graph WaveNet · AGCRN</text>
+<text x="151" y="181" font-size="20" fill="#4b6075" font-weight="500" text-anchor="start">站点之间的联系能从数据中学吗？</text>
+<line x1="151" y1="210" x2="604" y2="210" stroke="#d7e1ea" stroke-width="1.4" />
+<circle cx="121" cy="251" r="13" fill="white"/>
+<circle cx="121" cy="251" r="8" fill="#1956a7"/>
+<text x="101" y="258" font-size="19" fill="#1956a7" font-weight="700" text-anchor="end">2023</text>
+<text x="151" y="248" font-size="22" fill="#182f45" font-weight="700" text-anchor="start">PDFormer · STAEformer</text>
+<text x="151" y="281" font-size="20" fill="#4b6075" font-weight="500" text-anchor="start">如何表示传播延迟和时空差异？</text>
+<line x1="151" y1="310" x2="604" y2="310" stroke="#d7e1ea" stroke-width="1.4" />
+<circle cx="121" cy="351" r="13" fill="white"/>
+<circle cx="121" cy="351" r="8" fill="#007165"/>
+<text x="101" y="358" font-size="19" fill="#007165" font-weight="700" text-anchor="end">2025</text>
+<text x="151" y="348" font-size="22" fill="#182f45" font-weight="700" text-anchor="start">TraffiDent</text>
+<text x="151" y="381" font-size="20" fill="#4b6075" font-weight="500" text-anchor="start">怎样把事件记录和路上的观测对齐？</text>
+<line x1="151" y1="410" x2="604" y2="410" stroke="#d7e1ea" stroke-width="1.4" />
+<circle cx="121" cy="451" r="13" fill="white"/>
+<circle cx="121" cy="451" r="8" fill="#007165"/>
+<text x="101" y="458" font-size="19" fill="#007165" font-weight="700" text-anchor="end">2026</text>
+<text x="151" y="448" font-size="22" fill="#182f45" font-weight="700" text-anchor="start">IGSTGNN</text>
+<text x="151" y="481" font-size="20" fill="#4b6075" font-weight="500" text-anchor="start">怎样估计各个站点受到的事件影响？</text>
+</g>
+</svg>
