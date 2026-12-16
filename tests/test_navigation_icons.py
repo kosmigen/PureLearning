@@ -120,6 +120,23 @@ class NavigationIconTests(unittest.TestCase):
         for title in ("Hidden page", "Hidden folder"):
             self.assert_no_icon(rows, title)
 
+    def test_links_do_not_interrupt_icon_resolution(self):
+        with (self.docs / "guide/.nav.yml").open("a") as nav:
+            nav.write("  - External guide: https://example.org/guide/\n")
+        build(self.config)
+        rows = self.rows()
+        self.assert_no_icon(rows, "External guide")
+        self.assert_icon(rows, "Renamed page", "brain")
+
+    def test_unresolved_entries_still_warn_in_preview(self):
+        self.config.strict = False
+        with (self.docs / "guide/.nav.yml").open("a") as nav:
+            nav.write("  - Planned section: upcoming\n  - Planned article: next.md\n")
+        with self.assertLogs("mkdocs.structure.nav", level="WARNING") as logs:
+            build(self.config)
+        for target in ("upcoming", "next.md"):
+            self.assertTrue(any(target in message for message in logs.output))
+
     def test_new_icon_can_be_selected_without_adding_an_svg(self):
         self.write("guide/page.md", "---\nicon: lucide/rocket\n---\n\n# Page")
         build(self.config)

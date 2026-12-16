@@ -73,10 +73,12 @@ def on_env(env, *, config, files):
     def generated_groups(item, parent):
         if item.is_page:
             return [PurePosixPath(item.file.src_uri)]
+        if not item.is_section:
+            # MkDocs links, including unresolved nav targets, have no source file or children.
+            return []
         directory = getattr(item, "kb_nav_directory", parent)
-        paths = [path for child in getattr(item, "children", [])
-                 for path in generated_groups(child, directory)]
-        if item.is_section and not getattr(item, "kb_nav_bound", False) and paths:
+        paths = [path for child in item.children for path in generated_groups(child, directory)]
+        if not getattr(item, "kb_nav_bound", False) and paths:
             # Generated groups have no physical awesome-nav node. Match only
             # configurations below their real parent, never inherit its icon.
             matches = [path for path in icons if path != parent and path.is_relative_to(parent)
