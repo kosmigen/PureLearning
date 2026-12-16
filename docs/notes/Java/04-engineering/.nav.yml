@@ -1,0 +1,8 @@
+icon: lucide/wrench
+
+nav:
+  - Maven 与项目结构: 01-maven-and-project-layout.md
+  - JUnit 5 与 Mockito 测试: 02-testing-junit5-and-mockito.md
+  - SLF4J、Logback 与 MDC 日志: 03-logging-slf4j-and-logback.md
+  - Jackson 与参数校验: 04-json-and-validation.md
+  - 打包部署与可观测性: 05-packaging-and-observability.md

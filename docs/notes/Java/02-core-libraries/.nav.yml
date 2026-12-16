@@ -1,0 +1,10 @@
+icon: lucide/boxes
+
+nav:
+  - 泛型与类型擦除: 01-generics-and-type-erasure.md
+  - 集合框架与底层结构: 02-collections-framework.md
+  - Lambda、Stream 与 Optional: 03-lambda-streams-and-optional.md
+  - I/O、NIO.2 与序列化: 04-io-nio-and-files.md
+  - 日期时间与正则表达式: 05-datetime-and-regex.md
+  - 网络编程与 HttpClient: 06-networking-and-http.md
+  - 反射、动态代理与注解: 07-reflection-and-annotations.md

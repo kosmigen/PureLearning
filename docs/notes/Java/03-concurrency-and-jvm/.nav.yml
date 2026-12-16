@@ -1,0 +1,9 @@
+icon: lucide/cpu
+
+nav:
+  - 线程模型与 JMM: 01-threads-and-jmm.md
+  - JUC 锁、AQS 与并发容器: 02-juc-locks-and-collections.md
+  - 线程池与 CompletableFuture: 03-executors-and-async.md
+  - 虚拟线程与结构化并发: 04-virtual-threads.md
+  - JVM 内存与类加载机制: 05-jvm-memory-and-classloading.md
+  - 垃圾回收与性能诊断: 06-gc-and-jvm-tuning.md

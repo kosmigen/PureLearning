@@ -1,0 +1,7 @@
+icon: lucide/database
+
+nav:
+  - JDBC 与 HikariCP 连接池: 01-jdbc-and-connection-pool.md
+  - 事务隔离级别与锁机制: 02-transactions-and-locking.md
+  - MyBatis 与 Spring Data JPA: 03-mybatis-and-jpa.md
+  - Redis 与缓存架构: 04-redis-and-caching.md

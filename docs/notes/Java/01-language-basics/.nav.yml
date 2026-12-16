@@ -1,0 +1,9 @@
+icon: lucide/book-open
+
+nav:
+  - 基础语法与数据类型: 01-syntax-and-types.md
+  - 流程控制与数组: 02-control-flow-and-arrays.md
+  - 字符串与文本处理: 03-strings-and-text.md
+  - 面向对象与 Record: 04-oop-classes-and-objects.md
+  - 接口、枚举与密封类: 05-interfaces-and-sealed.md
+  - 异常体系与资源管理: 06-exceptions-and-assertions.md
