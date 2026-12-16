@@ -1,0 +1,9 @@
+icon: lucide/git-branch
+
+nav:
+  - 线性回归与正则化: regression.md
+  - 逻辑回归与分类指标: classification.md
+  - 决策树与集成学习: trees.md
+  - 聚类与降维: clustering.md
+  - 泛化与模型选择: validation.md
+  - 时间序列分析与预测: forecast.md

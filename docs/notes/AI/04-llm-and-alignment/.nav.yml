@@ -1,0 +1,10 @@
+icon: lucide/sparkles
+
+nav:
+  - 分词、嵌入与文本生成: tokens.md
+  - 预训练与缩放定律: pretraining.md
+  - 提示工程、微调与 LoRA: adaptation.md
+  - 偏好对齐与 AI 安全: alignment-and-safety.md
+  - RAG 与混合检索: retrieval.md
+  - 智能体与记忆架构: agents.md
+  - 大模型与系统评估: evaluation.md

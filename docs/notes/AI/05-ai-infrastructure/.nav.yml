@@ -1,0 +1,7 @@
+icon: lucide/cpu
+
+nav:
+  - 显存计算与硬件规划: vram-and-hardware.md
+  - 模型量化与压缩: quantization.md
+  - 本地部署与推理引擎: inference-serving.md
+  - 分布式训练基础: distributed-training.md

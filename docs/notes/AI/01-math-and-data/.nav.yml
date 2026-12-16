@@ -1,0 +1,8 @@
+icon: lucide/sigma
+
+nav:
+  - 从问题到样本: tasks.md
+  - 线性代数与张量: vectors.md
+  - 概率与信息论基础: statistics.md
+  - 微积分与优化器: gradients.md
+  - 数据清洗与特征工程: preprocessing.md

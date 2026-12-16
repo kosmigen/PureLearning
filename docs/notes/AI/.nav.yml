@@ -2,4 +2,8 @@ icon: lucide/brain
 
 nav:
   - AI 概述: intro.md
-
+  - 数据与数学基础: 01-math-and-data
+  - 机器学习: 02-machine-learning
+  - 深度学习与框架: 03-deep-learning
+  - 大语言模型与对齐: 04-llm-and-alignment
+  - AI 基础设施与推理部署: 05-ai-infrastructure

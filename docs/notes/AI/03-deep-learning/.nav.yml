@@ -1,0 +1,9 @@
+icon: lucide/layers
+
+nav:
+  - 神经网络与前向传播: networks.md
+  - 反向传播与训练优化: backprop.md
+  - PyTorch 核心实战: pytorch.md
+  - 卷积、循环网络与序列: sequences.md
+  - 注意力与 Transformer: attention.md
+  - 强化学习基础: reinforcement-learning.md
