@@ -150,7 +150,7 @@ markdown_extensions:
   - pymdownx.tilde
 
 extra:
-  home_background_entry: home-grainient=frontend/grainient/HomeGrainient.jsx
+  home_background_entry: home-grainient=frontend/grainient/Grainient.js
   canonical_origin: *primary_origin
   # Shared header and footer links; sidebar structure remains in .nav.yml files.
   site_navigation:

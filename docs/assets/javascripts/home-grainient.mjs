@@ -16,13 +16,6 @@ function syncHomeGrainient() {
     if (!entry.isIntersecting || !active) return;
     observer.disconnect();
 
-    if (!document.querySelector("link[data-home-grainient-styles]")) {
-      const link = document.createElement("link");
-      link.rel = "stylesheet";
-      link.href = new URL("../home-grainient.css", import.meta.url);
-      link.dataset.homeGrainientStyles = "";
-      document.head.append(link);
-    }
     import(new URL("../home-grainient.js", import.meta.url).href)
       .then(({ mountHomeGrainient }) => {
         if (active && host.isConnected) unmount = mountHomeGrainient(host);
