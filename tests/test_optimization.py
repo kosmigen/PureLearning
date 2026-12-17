@@ -11,7 +11,8 @@ from xml.etree import ElementTree
 from mkdocs.exceptions import ConfigurationError
 from PIL import Image
 
-from hooks.performance import _lazy_search
+from hooks.diagrams import on_page_content as wrap_diagrams
+from hooks.performance import _lazy_search, _local_mermaid
 from scripts.check_site import Page
 from scripts.update_funds import check_age, download
 from site_fixture import built_site
@@ -85,6 +86,47 @@ class OptimizationTests(unittest.TestCase):
         path = re.search(r'src="([^"]*bundle[^"]*\.js)"', home)[1]
         self.assertIn("window.kbSearchReady", (self.site / path).read_text())
         self.assertIn("window.kbSearchReady", home)
+        search = self.site / "search"
+        docs = json.loads((search / "search_index.json").read_text())["docs"]
+        titles = json.loads((search / "titles.json").read_text())
+        self.assertEqual(titles, [[d["location"], d["title"]] for d in docs if "#" not in d["location"]])
+        self.assertLess((search / "titles.json").stat().st_size, 64 * 1024)
+
+    def test_mermaid_uses_the_local_pinned_bundle(self):
+        with self.assertRaises(ConfigurationError):
+            _local_mermaid("unexpected upstream API", "mermaid.js")
+        scripts = self.site / "assets/javascripts"
+        bundle = next(scripts.glob("v-*-bundle.*.min.js")).read_text()
+        mermaid = next((self.site / "assets").glob("v-*-mermaid.js"))
+        self.assertIn(mermaid.name, bundle)
+        self.assertNotIn("unpkg.com/mermaid", bundle)
+        self.assertTrue((self.site / "assets/licenses/mermaid.txt").is_file())
+        self.assertNotIn(mermaid.name, (self.site / "index.html").read_text())
+
+    def test_sequence_participant_named_loop_keeps_its_label(self):
+        source = """<pre class="mermaid"><code>sequenceDiagram
+    participant Loop as "Event Loop"
+    loop Loop is running
+        Writer-&gt;&gt;Loop: Start Loop
+        Loop--&gt;&gt;Writer: Ready
+        Note over Loop: Loop
+    end
+</code></pre>"""
+        rendered = wrap_diagrams(source)
+        self.assertIn('participant "Loop" as "Event Loop"', rendered)
+        self.assertIn("loop Loop is running", rendered)
+        self.assertIn('Writer-&gt;&gt;"Loop": Start Loop', rendered)
+        self.assertIn('"Loop"--&gt;&gt;Writer: Ready', rendered)
+        self.assertIn('Note over "Loop": Loop', rendered)
+        other = source.replace("participant Loop", "participant Worker")
+        self.assertIn(other, wrap_diagrams(other))
+
+    def test_homepage_animation_stays_small(self):
+        assets = self.site / "assets"
+        entry = next(assets.glob("v-*-home-grainient.js"))
+        dependencies = re.findall(r'"[.]/(chunk-[^"]+[.]js)"', entry.read_text())
+        total = entry.stat().st_size + sum((assets / path).stat().st_size for path in dependencies)
+        self.assertLess(total, 20 * 1024)
 
     def test_image_checks(self):
         sample = Page('<img alt="" src="one.png" srcset="two.png 2x, three.png 3x">\n<img src="four.png">')
