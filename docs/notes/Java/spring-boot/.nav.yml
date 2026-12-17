@@ -2,10 +2,9 @@ icon: simple/springboot
 
 nav:
   - 认识 Spring Boot: intro.md
-  # 创建对应的 Markdown 文件后，逐项启用。
-  # - IoC、依赖注入与 AOP: 01-ioc-di-and-aop.md
-  # - 自动装配与外部化配置: 02-auto-configuration.md
-  # - Spring MVC 与 REST API: 03-spring-mvc-and-rest-api.md
-  # - 声明式事务与数据访问: 04-data-access-and-tx.md
-  # - 认证授权与 Spring Security: 05-security-and-auth.md
-  # - 测试切片、Actuator 与部署: 06-testing-actuator-and-deploy.md
+  - IoC、依赖注入与 AOP: 01-ioc-di-and-aop.md
+  - 自动装配与外部化配置: 02-auto-configuration.md
+  - Spring MVC 与 REST API: 03-spring-mvc-and-rest-api.md
+  - 声明式事务与数据访问: 04-data-access-and-tx.md
+  - 认证授权与 Spring Security: 05-security-and-auth.md
+  - 测试切片、Actuator 与部署: 06-testing-actuator-and-deploy.md

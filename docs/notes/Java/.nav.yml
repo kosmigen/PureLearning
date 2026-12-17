@@ -2,10 +2,9 @@ icon: lucide/coffee
 
 nav:
   - Java 概述: intro.md
-  # 目录有正文且其 .nav.yml 只引用已有页面后，逐项启用。
-  # - Java 语言基础: 01-language-basics
-  # - 核心类库与常用编程: 02-core-libraries
-  # - 并发编程与 JVM: 03-concurrency-and-jvm
-  # - 项目工程与工具链: 04-engineering
-  # - 数据库与持久化: 05-data-and-persistence
+  - Java 语言基础: 01-language-basics
+  - 核心类库与常用编程: 02-core-libraries
+  - 并发编程与 JVM: 03-concurrency-and-jvm
+  - 项目工程与工具链: 04-engineering
+  - 数据库与持久化: 05-data-and-persistence
   - Spring Boot: spring-boot
