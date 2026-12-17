@@ -2,7 +2,9 @@
 
 from collections import Counter
 from html.parser import HTMLParser
+import json
 from pathlib import Path
+import re
 import unittest
 from urllib.parse import urljoin
 
@@ -20,6 +22,7 @@ class PageNavigation(HTMLParser):
         self.drawer_toc_controls = []
         self.mobile_groups = []
         self.mobile_links = []
+        self.desktop_links = []
         self.stylesheets = []
         self.group = None
         self.feed(source)
@@ -41,16 +44,19 @@ class PageNavigation(HTMLParser):
             if self.stack:
                 menu = self.stack[-1]
                 mobile = any(frame["kind"] == "kb-navigation--mobile" for frame in self.stack)
+                desktop = any(frame["kind"] == "kb-navigation--desktop" for frame in self.stack)
                 root_link = menu["kind"] == "kb-site-navigation" or (
                     menu["kind"] in ("kb-navigation--mobile", "kb-navigation--desktop")
                     and "md-nav__link" in classes
                 )
-                if root_link or (mobile and "md-nav__link" in classes):
+                if root_link or ((mobile or desktop) and "md-nav__link" in classes):
                     self.link = {"href": attrs["href"], "text": "", "classes": classes}
                     if root_link:
                         menu["links"].append(self.link)
                     if mobile:
                         self.mobile_links.append(self.link)
+                    if desktop:
+                        self.desktop_links.append(self.link)
         if tag == "label" and "kb-mobile-section-title" in classes:
             self.group = {"attrs": attrs, "text": "", "has_icon": False}
             self.mobile_groups.append(self.group)
@@ -149,6 +155,28 @@ class NavigationLayoutTests(unittest.TestCase):
                           if section.get("mobile_direct_link", False)])
         for link in direct:
             self.assertFalse(link.get("has_icon"))
+
+    def test_mobile_tree_reuses_the_published_desktop_links(self):
+        home = (self.site / "index.html").read_text()
+        name = re.search(r'data-mobile-tree="([^"]+)"', home)[1]
+        fragments = json.loads((self.site / "assets" / name).read_text())
+        placeholders = re.findall(r'data-mobile-branch="([^"]+)"', home)
+        self.assertEqual(set(placeholders), set(fragments))
+        self.assertNotIn("notes/Python/01-language/", home)
+        self.assertLess(len(home.encode()), 70 * 1024)
+        menu = PageNavigation('<nav class="kb-navigation--mobile">' + "".join(fragments.values()) + "</nav>")
+        self.assertFalse(set(menu.ids) & set(PageNavigation(home).ids))
+        self.assertEqual(len(menu.ids), len(set(menu.ids)))
+        for link in menu.mobile_links:
+            self.assertFalse(link["href"].startswith("/"))
+        links = {urljoin(self.config.site_url, link["href"]) for link in menu.mobile_links}
+        links.update(urljoin(self.config.site_url, link["href"]) for link in PageNavigation(home).mobile_links)
+        overview = PageNavigation((self.site / "notes/overview/index.html").read_text())
+        base = urljoin(self.config.site_url, "notes/overview/")
+        desktop = {urljoin(base, link["href"]) for link in overview.desktop_links}
+        notes = urljoin(self.config.site_url, "notes/")
+        self.assertEqual({url for url in links if url.startswith(notes)},
+                         {url for url in desktop if url.startswith(notes)})
 
     def test_mobile_direct_links_stay_active_across_their_section(self):
         history = PageNavigation(next(

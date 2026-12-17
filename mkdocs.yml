@@ -164,6 +164,7 @@ extra:
       title_en: Docs
       url: notes/overview/
       paths: [notes/]
+      mobile_lazy: true
       hide_sidebar_title_on_desktop: true
     - id: projects
       title: 项目

@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
@@ -42,6 +43,11 @@ def check_site(site, base_url):
     pages = {path: Page(path.read_text(encoding="utf-8")) for path in site.rglob("*.html")}
     if not pages:
         yield f"{site}: no generated HTML pages"
+    # Lazy drawer fragments resolve their links from the deployment root.
+    for path in (site / "assets").glob("v-*-mobile-*.json"):
+        branches = json.loads(path.read_text(encoding="utf-8"))
+        pages[path] = Page("\n".join(branches.values()))
+        pages[path].base = base_url
     for path, page in sorted(pages.items()):
         relative = path.relative_to(site).as_posix()
         page_path = quote(relative.removesuffix("index.html"))

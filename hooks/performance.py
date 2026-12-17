@@ -8,6 +8,7 @@ import subprocess
 
 from mkdocs.exceptions import ConfigurationError
 from mkdocs.plugins import event_priority
+from mkdocs.structure.files import File
 
 
 def _lazy_search(script):
@@ -145,8 +146,39 @@ def on_post_build(*, config):
         index.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
+def _mobile_trees(env, config, files):
+    """Render deep branches once, with links relative to the deployment root."""
+    trees = {}
+    pages = {file.page.url: file.page for file in files.documentation_pages() if file.page}
+    for index, section in enumerate(config.extra.get("site_navigation", []), 1):
+        if not section.get("mobile_lazy"):
+            continue
+        landing = pages.get(section["url"])
+        if not landing or not landing.parent:
+            continue
+        root = list(landing.ancestors)[-1]
+        items = env.get_template("partials/nav-item.html").make_module({
+            "config": config, "features": config.theme["features"], "page": None, "base_url": ".",
+        })
+        branches = {}
+        for child_index, child in enumerate(root.children, 1):
+            if not getattr(child, "children", None):
+                continue
+            path = f"__mobile_nav_{index}_{child_index}"
+            markup = items.render(child, path, 2, root, expand_active=False)
+            branches[path] = env.filters["compact_navigation"](markup).strip()
+        if branches:
+            data = json.dumps(branches, ensure_ascii=False, separators=(",", ":")).encode()
+            digest = blake2s(data, digest_size=10).hexdigest()
+            name = f"v-{digest}-mobile-{section['id']}.json"
+            files.append(File.generated(config, f"assets/{name}", content=data))
+            trees[section["id"]] = name
+    return trees
+
+
 def on_env(env, *, config, files):
     # Only trim whitespace between navigation elements. Preserve <pre>, inline
     # prose spacing, script contents and intentionally hard-wrapped Markdown.
     env.filters["compact_navigation"] = lambda s: re.sub(r">\s+<", "><", s)
+    env.globals["mobile_trees"] = _mobile_trees(env, config, files)
     return env

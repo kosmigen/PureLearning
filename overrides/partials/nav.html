@@ -20,7 +20,8 @@
         <span class="md-ellipsis">{{ section.title }}</span>
         <span class="md-nav__icon md-icon"></span>
       </label>
-      <nav class="md-nav" data-md-level="1" aria-labelledby="{{ path }}_label">
+      {% set tree = mobile_trees.get(section.id) %}
+      <nav class="md-nav" data-md-level="1" aria-labelledby="{{ path }}_label"{% if tree %} data-mobile-tree="{{ tree }}"{% endif %}>
         <ul class="md-nav__list" data-md-scrollfix>
           {% if root and root.children %}
             {% for child in root.children %}
@@ -29,6 +30,11 @@
                   <a href="{{ section.url | url }}" class="md-nav__link kb-nav-row{% if page.url == section.url %} md-nav__link--active{% endif %}">
                     {{ item.render_content(child, label=section.title, directory=root) }}
                   </a>
+                </li>
+              {% elif tree and child.children %}
+                {# Keep each category reachable without JavaScript or when offline. #}
+                <li class="md-nav__item" data-mobile-branch="{{ path }}_{{ loop.index }}">
+                  {{ item.render_pruned(child) }}
                 </li>
               {% else %}
                 {{ item.render(child, path ~ "_" ~ loop.index, 2, root, expand_active=false) }}

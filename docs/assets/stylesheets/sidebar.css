@@ -12,7 +12,7 @@
 
 @media screen and (max-width: 76.234375em) {
   .kb-navigation--desktop { display: none; }
-  .kb-navigation--mobile { display: block; }
+  .kb-navigation--mobile { display: flex; }
 
   [dir="ltr"] .md-sidebar--primary {
     top: .4rem !important;
@@ -76,7 +76,14 @@
     font-size: 1.24rem;
   }
 
-  .kb-navigation--mobile > .md-nav__list { padding: .4rem .2rem; }
+  /* Keep the header in place and scroll the expanded accordion as one list. */
+  .md-sidebar--primary .kb-navigation--mobile > .md-nav__list {
+    min-height: 0;
+    padding: .4rem .2rem;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scroll-snap-type: none;
+  }
   .md-sidebar--primary .kb-navigation--mobile .kb-mobile-section-title {
     color: var(--color-ink);
     font-weight: 400;
