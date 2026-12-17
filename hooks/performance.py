@@ -116,7 +116,8 @@ def on_post_build(*, config):
     assets = site / "assets"
     if not (assets / "javascripts/page-features.mjs").is_file():
         return
-    _styles(Path(config.config_file_path).parent, assets)
+    root = Path(config.config_file_path).parent
+    _styles(root, assets)
     manifest = _publish(assets)
     # Do not touch code samples, article text, feeds or third-party domains.
     prefix = re.escape(urlsplit(config.site_url or "/").path)
@@ -136,7 +137,12 @@ def on_post_build(*, config):
             page.write_text(pattern.sub(replace, text))
     index = site / "search/search_index.json"
     if index.is_file():
-        index.write_text(json.dumps(json.loads(index.read_text()), ensure_ascii=False, separators=(",", ":")))
+        data = json.loads(index.read_text())
+        titles = [[doc["location"], doc["title"]] for doc in data["docs"] if "#" not in doc["location"]]
+        index.with_name("titles.json").write_text(
+            json.dumps(titles, ensure_ascii=False, separators=(",", ":"))
+        )
+        index.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
 def on_env(env, *, config, files):

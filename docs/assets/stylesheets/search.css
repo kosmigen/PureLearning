@@ -78,6 +78,8 @@
   background: var(--color-paper);
 }
 
+.md-search-result[aria-busy="true"] .md-search-result__meta { display: none; }
+
 .kb-search-scopes button {
   padding: .55rem .1rem;
   border-bottom: 2px solid transparent;

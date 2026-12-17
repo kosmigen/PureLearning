@@ -16,6 +16,8 @@
   Cache-Control: public, max-age=31536000, immutable
 /search/search_index.json
   Cache-Control: no-cache
+/search/titles.json
+  Cache-Control: no-cache
 /feed_rss.xml
   Cache-Control: public, max-age=300, must-revalidate
 /feed_rss_created.xml
