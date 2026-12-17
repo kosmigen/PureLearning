@@ -39,6 +39,16 @@ def _styles(root, assets):
     ], cwd=root, check=True)
 
 
+def _local_mermaid(script, filename):
+    # Material 9.7.7 uses RxJS defer (H) in its script loader. Import the ESM
+    # entry on subscription so only the required diagram types are downloaded.
+    source = '_t("https://unpkg.com/mermaid@11/dist/mermaid.min.js")'
+    if script.count(source) != 1 or 'function _t(e){let t=x("script",{src:e});return H(' not in script:
+        raise ConfigurationError("Material 的 Mermaid 加载入口已变化，请检查本地图表。")
+    loader = f'H(()=>import(new URL("assets/{filename}",Or.base).href).then(m=>{{window.mermaid=m.default}}))'
+    return script.replace(source, loader)
+
+
 def _publish(assets):
     versions = {}
 
@@ -63,8 +73,11 @@ def _publish(assets):
             version(css, text.encode())
 
     scripts = assets / "javascripts"
+    mermaid = assets / "mermaid.js"
+    version(mermaid, mermaid.read_bytes())
     for bundle in scripts.glob("bundle.*.min.js"):
-        version(bundle, _lazy_search(bundle.read_text()).encode())
+        script = _local_mermaid(_lazy_search(bundle.read_text()), versions[mermaid])
+        version(bundle, script.encode())
     # Process dependencies before their importers. The esbuild chunks already
     # carry a content hash. Preserve the directory for import.meta.url.
     math = scripts / "vendor/mathjax/tex-svg.js"

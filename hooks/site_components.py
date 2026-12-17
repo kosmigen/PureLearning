@@ -57,6 +57,7 @@ def on_files(files, *, config):
                     "funds=frontend/personal/Finance.jsx",
                     "reading=frontend/bookshelf/FlipCard.css",
                     "skills-wall=frontend/skills/SkillsWall.jsx",
+                    "mermaid=node_modules/mermaid/dist/mermaid.esm.min.mjs",
                     *entries,
                     "--bundle", "--splitting", "--minify", "--format=esm", "--jsx=automatic",
                     "--legal-comments=inline", "--chunk-names=chunk-[name]-[hash]",
@@ -77,6 +78,7 @@ def on_files(files, *, config):
                 continue
             files.append(File.generated(config, f"assets/{asset.name}", content=asset.read_bytes()))
     licenses = {
+        "mermaid": "LICENSE",
         "react": "LICENSE",
         "react-dom": "LICENSE",
         "scheduler": "LICENSE",
