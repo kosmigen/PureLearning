@@ -3,7 +3,7 @@ date:
   created: 2026-12-04
   updated: 2026-12-16
 slug: subscribing-to-chatgpt-pro-to-invest-in-myself
-image: https://raw.githubusercontent.com/kosmigen/picgo-pictures/master/20261202102933499.jpg
+image: https://raw.githubusercontent.com/kosmigen/picgo-pictures/master/20261218092750618.jpeg
 categories:
   - AI
   - 思考
