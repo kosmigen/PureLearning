@@ -1,25 +1,23 @@
 # 流程控制与数组
 
-电影院的座位表用 `boolean[][]` 表示，`false` 代表空位。从第一排开始找，找到一个就停。要是只在内层循环里写 `break`，走到下一排还会再找一次。
-
-如果这个方法只负责找座位，找到后直接 `return` 就够了。如果还要接着处理选中的座位，可以给外层循环加标签。两种写法都需要先弄清楚循环从哪一行继续。
+分支与循环决定代码的执行路径，数组则决定了定长数据在堆上的内存排布。本文涵盖条件短路求值、`switch` 从传统语句到模式匹配的演进、循环展开与跳转控制、数组内存布局与协变机制，以及 `Arrays` 工具类的常用方法与拷贝语义。示例基于 JDK 21 LTS（模式匹配 `switch` 需要 JDK 21+，其余特性适用于 Java 17+）。
 
 ## 条件分支与布尔短路求值
 
-### if / else 与悬空 else
+### `if / else` 与悬空 `else`
 
-`if` 括号里需要一个布尔值。想判断还有没有空位，可以写 `if (freeSeats > 0)`。如果 `freeSeats` 是整数，直接写 `if (freeSeats)` 会编译失败。
+Java 要求 `if`、`while` 和 `for` 的条件表达式严格为 `boolean` 类型，不会像 C 或 Python 那样将非零整数或非空引用隐式视为真值；例如 `if (count)` 无法通过编译，必须显式写作 `if (count > 0)`。
 
-省略花括号时，`else` 会和离它最近、还没配对的 `if` 结合。缩进对编译器没有影响。遇到嵌套的条件判断，把两层花括号都写出来更容易读。
+当嵌套 `if / else` 省略花括号时，语法规定 `else` 总是与离它最近、尚未配对的 `if` 结合（悬空 `else` 问题，JLS §14.9），源码缩进对编译器没有任何约束力。对单行分支同样保留花括号，既能避免视觉误导，也能防止后续新增语句时意外滑出条件块。
 
 ### 短路运算符 `&&`、`||` 与非短路 `&`、`|`
 
-逻辑运算符 `&&`（短路与）和 `||`（短路或）从左到右求值，一旦左侧足以决定最终布尔结果，右侧表达式直接跳过、不会执行。
+逻辑运算符 `&&`（短路与）和 `||`（短路或）从左到右求值，左侧一旦足以决定最终布尔结果，右侧表达式便不再求值：
 
-- `a && b`：当 `a` 为 `false` 时，不再求值 `b`；
-- `a || b`：当 `a` 为 `true` 时，不再求值 `b`。
+- `a && b`：当 `a` 为 `false` 时直接返回 `false`，跳过 `b`；
+- `a || b`：当 `a` 为 `true` 时直接返回 `true`，跳过 `b`。
 
-`&` 和 `|` 在操作数为整数时是按位运算，在操作数为 `boolean` 时则是**非短路逻辑运算**——无论左侧结果如何，两侧都会被完整求值。生产代码中几乎总应使用 `&&` 与 `||` 进行前置空值或边界守卫（如 `if (text != null && !text.isEmpty())`），仅在明确需要两侧副作用都执行时才考虑 `&` / `|`（更推荐拆分为独立语句表达意图）。
+`&` 和 `|` 在操作数为整数时执行按位运算，在操作数为 `boolean` 时则执行**非短路逻辑运算**——无论左侧真假如何，两侧都会完整求值。业务代码中应使用 `&&` 与 `||` 进行前置空值或边界守卫（如 `if (text != null && !text.isEmpty())`）；如果确实需要两侧副作用都执行，拆成独立语句比使用 `&` / `|` 更清晰：
 
 ```java title="ShortCircuitDemo.java"
 public class ShortCircuitDemo {
@@ -47,7 +45,7 @@ public class ShortCircuitDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 guarded safely against null
@@ -58,33 +56,31 @@ non-short-circuit &:
   result = false
 ```
 
-## switch 的演进：传统语句、表达式与模式匹配
+## `switch` 的演进：传统语句、表达式与模式匹配
 
-Java 的 `switch` 经历了三个阶段的演进，到 **JDK 21** 已成为兼具值返回、空值安全与类型解构能力的现代分支结构。
+Java 的 `switch` 经历了三个阶段的演进，到 **JDK 21** 已同时具备值返回、空值安全处理与类型解构能力：
 
 | 阶段 | 引入版本 | 核心特性 | 关键约束与改进 |
 | :--- | :--- | :--- | :--- |
-| 传统 `switch` 语句 | JDK 1–13 | 冒号 `case X:`，支持 `byte`/`short`/`char`/`int`（及包装类）、`enum`、`String` | 忘记 `break` 会触发穿透（Fall-through）；各 `case` 共享同一作用域；遇到 `null` 直接抛 `NullPointerException` |
-| `switch` 表达式 | JDK 14（JEP 361） | 箭头语法 `->`、多标签 `case A, B ->`、直接返回值、`yield` 块返回 | 箭头分支**不会穿透**；每个分支拥有独立作用域；作为表达式时编译器强制要求**穷尽性（Exhaustiveness）** |
-| 模式匹配 `switch` | JDK 21（JEP 441） | 支持任意引用类型、类型模式 `case String s ->`、`when` 守卫条件、`case null` 分支 | 支持在同一 `switch` 中显式处理 `null`；配合 `sealed` 密封类可在不写 `default` 的情况下通过穷尽性校验 |
+| 传统 `switch` 语句 | JDK 1–13 | 冒号 `case X:`，支持 `byte`/`short`/`char`/`int`（及包装类）、`enum`、`String` | 漏写 `break` 会触发穿透（Fall-through）；各 `case` 共享同一作用域；遇到 `null` 直接抛 `NullPointerException` |
+| `switch` 表达式 | JDK 14（JEP 361） | 箭头语法 `->`、多标签 `case A, B ->`、直接返回值、`yield` 块返回 | 箭头分支不会穿透；每个分支拥有独立作用域；作为表达式时编译器强制检查穷尽性（Exhaustiveness） |
+| 模式匹配 `switch` | JDK 21（JEP 441） | 支持任意引用类型、类型模式 `case String s ->`、`when` 守卫条件、`case null` 分支 | 可在同一 `switch` 中显式接管 `null`；配合 `sealed` 密封类可在不写 `default` 时通过穷尽性校验 |
 
 ### 底层字节码：`tableswitch` 与 `lookupswitch`
 
-编译期 `javac` 会根据整数 `case` 标签的稀疏程度选择不同的 JVM 指令。
+编译期 `javac` 会根据整型 `case` 常量的分布密度选用不同的 JVM 分发指令：
 
-- **`tableswitch`**：当 `case` 常量比较密集（最大值与最小值跨度不大）时，生成连续跳转表，按偏移量索引，时间复杂度 `O(1)`。
-- **`lookupswitch`**：当 `case` 常量跨度很大、分布稀疏时，生成按值排序的键值表，运行时做二分查找，时间复杂度 `O(log n)`。
-- **`String` 类型的 `switch`**：编译器先对字符串 `hashCode()` 做一次整型 `switch`，命中桶后再用 `equals()` 逐一核对以处理哈希冲突。
+- **`tableswitch`**：当 `case` 常量较为密集（最大值与最小值跨度不大）时，生成连续跳转表，按偏移量直接索引，时间复杂度为 `O(1)`。
+- **`lookupswitch`**：当 `case` 常量跨度较大、分布稀疏时，生成按值升序排列的键值表，运行期做二分查找，时间复杂度为 `O(log n)`。
+- **`String` 类型的 `switch`**：编译器将其拆为两步——先对 `hashCode()` 做一次整型 `switch`，命中哈希桶后再调用 `equals()` 逐一核对，以正确处理哈希碰撞。
 
-### 箭头表达式、`yield` 与 `when` 守卫规则
+### 箭头表达式、`yield` 与模式匹配语义
 
-在 JDK 21 的模式匹配 `switch` 中，有三条必须掌握的语义规则。
+在 JDK 21 的模式匹配 `switch` 中，分支排列顺序受编译器**支配性检查（Dominance）**约束：范围更窄的子类模式或带 `when` 守卫的分支必须位于更宽泛的无条件模式之前。例如 `case String s when s.isBlank() ->` 必须写在 `case String s ->` 前面，否则编译器会报支配性错误，阻止不可达分支进入字节码。
 
-1. **分支顺序与支配性检查（Dominance）**：范围更窄或带 `when` 守卫的 `case` 必须写在更宽泛的无条件父类模式之前。例如 `case String s when s.isBlank() ->` 必须位于 `case String s ->` 之前，否则编译器报支配性错误，避免不可达分支。
-2. **`null` 处理语义**：默认情况下 `switch (obj)` 在 `obj == null` 时仍抛出 `NullPointerException`（保持历史兼容）。只要显式写出 `case null ->` 或合并写法 `case null, default ->`，就能在分支内安全接管 `null`。
-3. **块分支用 `yield` 返回值**：箭头右侧若只有单条表达式直接写出即可。需要多条语句计算结果时用 `{ ... yield value; }`。`yield` 是上下文关键字，仅用于 `switch` 表达式产值。
+为保持历史兼容性，`switch (obj)` 在 `obj == null` 时默认仍抛出 `NullPointerException`。只要在分支中显式写出 `case null ->` 或合并写成 `case null, default ->`，就能安全接管 `null` 输入而不必在外层额外判空。
 
-关于 `sealed` 密封类与 Record 模式在 `switch` 中的穷尽解构，详见 [接口、枚举与密封类](05-interfaces-and-sealed.md)。
+箭头分支右侧若为单条表达式可直接产出结果；需要多条语句计算返回值时使用代码块 `{ ... yield value; }`。`yield` 是上下文关键字，专门用于向 `switch` 表达式交回分支值：
 
 ```java title="ModernSwitchDemo.java"
 public class ModernSwitchDemo {
@@ -124,7 +120,7 @@ public class ModernSwitchDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 2024-02 days: 29
@@ -138,25 +134,26 @@ describe -> int[] length=3
 describe -> other(Double)
 ```
 
+结合 `sealed` 密封类与 Record 模式实现无 `default` 的穷尽匹配，详见 [接口、枚举与密封类](05-interfaces-and-sealed.md)。
+
 ## 循环结构与跳转控制
 
-### 四种循环与增强 for 的编译期展开
+### 四种循环与增强 `for` 的编译期展开
 
-Java 提供四种循环语句：`for`、`while`、`do-while` 以及 JDK 5 引入的增强 `for`（for-each）。其中 `do-while` 至少执行一次循环体，其余三种均先判断条件再进入循环体。
+Java 提供 `for`、`while`、`do-while` 以及 JDK 5 引入的增强 `for`（for-each）四种循环结构。除 `do-while` 至少执行一次循环体外，其余三种均先评估条件再进入循环体。
 
-增强 `for` 是编译器语法糖，根据遍历目标不同展开为两种字节码结构。
+增强 `for` 是编译器语法糖，会按遍历目标类型展开为两种不同的字节码结构：
 
-- **遍历数组**：`for (int x : arr)` 编译期展开为带局部长度缓存的标准下标循环 `for (int i = 0; i < arr.length; i++)`，无额外对象分配。
-- **遍历 `Iterable<T>` 集合**：`for (String s : list)` 编译期展开为 `Iterator<String> it = list.iterator(); while (it.hasNext()) { ... }`。在增强 `for` 中直接调用集合的 `add` / `remove` 会破坏快速失败迭代器（fail-fast）的修改计数并抛出 `ConcurrentModificationException`（详见 [集合框架与底层结构](../02-core-libraries/02-collections-framework.md)）。
+- **遍历数组**：`for (int x : arr)` 展开为缓存数组长度的标准下标循环 `for (int i = 0; i < arr.length; i++)`，无额外对象分配。
+- **遍历 `Iterable<T>` 集合**：`for (String s : list)` 展开为基于 `Iterator<String>` 的 `hasNext()` / `next()` 循环。在循环体内直接调用集合自身的 `add` 或 `remove` 会破坏快速失败（fail-fast）迭代器的修改计数，抛出 `ConcurrentModificationException`（详见 [集合框架与底层结构](../02-core-libraries/02-collections-framework.md)）。
 
-一个常见误区是在增强 `for` 中试图修改数组槽位的值：循环变量 `x` 只是数组元素的值副本（或引用副本），执行 `x = x * 2` 只会改写局部变量，**不会回写原数组**。需要原地修改数组元素或访问下标时，应使用传统索引 `for` 循环。
+增强 `for` 的循环变量保存的是当前元素的值副本（或引用副本），对循环变量重新赋值（如 `n *= 10`）只会改动局部变量本身，不会写回原数组槽位。需要原地更新数组元素或读取下标时，应改用传统索引 `for` 循环。
 
-### break、continue 与带标签跳转
+### `break`、`continue` 与带标签跳转
 
-在单层循环中，`break` 立即结束当前循环，`continue` 跳过本轮剩余语句进入下一次迭代。当存在多层嵌套循环且需要从内层直接跳出外层循环时，Java 允许在循环语句前定义标签（Label），使用 `break outer;` 或 `continue outer;` 跳转。
+单层循环中，`break` 终止当前循环，`continue` 跳过本轮剩余语句进入下一次迭代。遇到多层嵌套循环且需要从内层直接跳出外层时，可以在外层循环前声明标签（Label），通过 `break outer;` 或 `continue outer;` 精确控制跳转目标。
 
-- 带标签的 `break` / `continue` 只能指向包围它的外层循环或语句块，不是 C 语言的任意 `goto`。
-- 在如果嵌套查找逻辑较为独立，将双层循环抽取为独立辅助方法并直接 `return`，通常比带标签跳转更易读、也更便于单元测试。
+带标签的 `break` / `continue` 只能指向包围当前语句的外层循环或语句块，并非 C 语言的任意 `goto`。如果嵌套查找本身是一个独立的子任务，将其抽成辅助方法并在命中后直接 `return` 通常比带标签跳转更易读、也更便于单元测试；当跳出循环后仍需在当前方法内继续使用查找到的坐标或状态时，再考虑使用标签跳转：
 
 ```java title="LoopsAndLabelsDemo.java"
 import java.util.Arrays;
@@ -192,7 +189,7 @@ public class LoopsAndLabelsDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 after for-each reassign: [1, 2, 3]
@@ -203,16 +200,15 @@ found 55 at (1, 1)
 
 ### 数组对象结构与连续内存
 
-创建 `int[] a = new int[3];` 时，数组对象包含三个 `int` 元素，变量 `a` 保存数组引用。执行 `int[] b = a;` 后，两者指向同一份数组，修改 `b[0]` 也就改变了 `a[0]`。
+Java 中的数组是分配在堆上的完整对象，变量保存的是数组引用。执行 `int[] b = a;` 后，两个变量指向同一个数组实例，通过 `b[0]` 修改元素会立即反映在 `a[0]` 上。每个数组对象都带有一个 `final` 字段 `length`（区别于 `String.length()` 方法），一旦创建，数组长度便不可改变。
 
-- 任何数组对象都包含一个 `final` 长度字段 `length`（不是方法，与 `String.length()` 区分），创建后长度不可改变。
-- 在 HotSpot 64 位开启压缩指针（CompressedOops）的常见配置下，数组对象头通常占 **16 字节**（8B Mark Word + 4B Klass Pointer + 4B 数组长度），紧随其后是连续排列的元素数据区并按 8 字节对齐填充。
-- **原始类型数组（如 `int[]`）**把原始值直接连续存放在数据区内，内存紧凑且 CPU 缓存命中率高，下标访问为严格的 `O(1)`，越界时 JVM 自动插入边界检查并抛出 `ArrayIndexOutOfBoundsException`。
-- **引用类型数组（如 `String[]`）**的数据区连续存放的是对象引用（压缩指针下每槽 4 字节），实际对象分散在堆中其他位置，访问元素会产生一次间接解引用。
+在 64 位 HotSpot 开启压缩指针（CompressedOops）的常见配置下，数组对象头通常占 **16 字节**（8 B Mark Word + 4 B Klass Pointer + 4 B 数组长度），紧随其后的是连续排列的元素数据区，末尾按 8 字节对齐填充。
 
-### 多维数组：数组的数组（锯齿数组）
+原始类型数组（如 `int[]`）将数值直接紧凑存放在数据区内，CPU 缓存局部性好，下标读写为 `O(1)`，每次访问均由 JVM 执行边界校验并在越界时抛出 `ArrayIndexOutOfBoundsException`。引用类型数组（如 `String[]`）的数据区连续存放的是对象引用（压缩指针下每槽 4 字节），目标对象本体分散在堆中其他位置，读取元素时会产生一次间接寻址。
 
-与 C/C++ 中 `int a[3][4]` 占据一整块连续二维内存不同，Java 的多维数组本质上是**“数组的数组”**。`int[][] matrix = new int[3][];` 只先分配包含 3 个引用的外层数组（初始每个槽位为 `null`），随后每行可以独立分配不同长度的一维数组，形成不规则的锯齿数组（Jagged Array）。
+### 多维数组与锯齿数组
+
+与 C/C++ 中 `int a[3][4]` 占据一整块连续二维内存不同，Java 的多维数组本质上是**“数组的数组”**。执行 `int[][] matrix = new int[3][];` 时，JVM 只分配包含 3 个引用槽位的外层数组（默认元素为 `null`），各行可以按需分配不同长度的一维数组，形成不规则的锯齿数组（Jagged Array）：
 
 ```mermaid
 flowchart LR
@@ -222,13 +218,11 @@ flowchart LR
     OUTER -->|"index 2"| R2["堆: int[] {7} (length=1)"]
 ```
 
-因此访问 `matrix[r][c]` 在底层会执行两次数组边界检查与两次内存寻址。
+这种布局意味着访问 `matrix[r][c]` 在底层需要执行两次边界检查与两次内存寻址。遍历第 `r` 行时，内层循环上限应始终写成 `matrix[r].length`，而非假定所有行与 `matrix[0].length` 等长；若某一行尚未初始化仍为 `null`，访问其列元素将抛出 `NullPointerException`。在维度固定的数值计算场景下，把二维坐标 `(r, c)` 拍平为一维数组 `data[r * cols + c]` 可以消除间接寻址并提升缓存命中率。
 
-如果某一行未初始化仍为 `null`，访问 `matrix[r][0]` 会抛出 `NullPointerException`。在高性能数值计算中，如果矩阵维度固定，常把二维坐标 `(r, c)` 拍平为一维数组 `data[r * cols + c]` 以获得连续内存局部性。
+### 数组协变与 `ArrayStoreException`
 
-### 数组协变与 ArrayStoreException
-
-Java 数组是**协变（Covariant）**的：因为 `String` 是 `Object` 的子类，所以 `String[]` 也是 `Object[]` 的子类型。为了在运行期守住类型安全，JVM 在每次向引用数组写入元素时都会校验实际元素类型是否兼容数组底层的组件类型（Reified Type），不兼容则抛出 `ArrayStoreException`。这也是后续 Java 泛型选择**不变（Invariant）**设计的重要历史背景，详见 [泛型与类型擦除](../02-core-libraries/01-generics-and-type-erasure.md)。
+Java 数组是**协变（Covariant）**的：既然 `String` 是 `Object` 的子类，`String[]` 也是 `Object[]` 的子类型，允许将 `String[]` 赋给 `Object[]` 变量。为了守住类型安全，数组在运行期保留了组件类型信息（Reified Type），JVM 在每次向引用数组写入元素时都会核对实际写入对象与底层组件类型是否兼容，不兼容则抛出 `ArrayStoreException`：
 
 ```java title="ArrayLayoutAndCovarianceDemo.java"
 public class ArrayLayoutAndCovarianceDemo {
@@ -257,7 +251,7 @@ public class ArrayLayoutAndCovarianceDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 int[] runtime class    : [I
@@ -266,35 +260,38 @@ row lengths            : 2, 4, 1
 array covariance error : ArrayStoreException
 ```
 
-## Arrays 工具类与数组拷贝语义
+数组在运行期才拦截不兼容写入的缺陷，正是 Java 泛型采用**不变（Invariant）**设计、把类型检查前移到编译期的重要背景，详见 [泛型与类型擦除](../02-core-libraries/01-generics-and-type-erasure.md)。
+
+## `Arrays` 工具类与数组拷贝语义
 
 ### `java.util.Arrays` 常用方法
 
-直接打印 `int[]` 会得到类似 `[I@2a139a55` 的字符串，末尾是哈希值的十六进制表示。看一维数组内容用 `Arrays.toString`，看嵌套数组用 `Arrays.deepToString`。
+数组类型没有重写 `Object.toString()` 与 `Object.equals()`：直接打印 `int[]` 只会输出类似 `[I@2a139a55` 的类型编码与哈希值，调用 `a.equals(b)` 也等同于引用比较 `a == b`。格式化输出与内容判等应统一通过 `java.util.Arrays` 完成：
 
-| 方法 | 适用对象与算法复杂度 | 容易忽略的地方 |
+| 方法 | 适用对象与复杂度 | 使用要点 |
 | :--- | :--- | :--- |
-| `Arrays.toString(a)` / `Arrays.deepToString(a)` | 一维 / 多维数组，`O(n)` | 二维及以上数组必须用 `deepToString`，否则内层仍打印地址哈希 |
-| `Arrays.equals(a, b)` / `Arrays.deepEquals(a, b)` | 一维 / 多维内容判等，`O(n)` | 数组自身未重写 `Object.equals`，`a.equals(b)` 等价于 `a == b` |
-| `Arrays.compare(a, b)` / `Arrays.mismatch(a, b)` | 字典序比较 / 找首个不同下标（JDK 9+），`O(n)` | 完全相同时 `mismatch` 返回 `-1` |
-| `Arrays.sort(a)` | 原始类型用 **Dual-Pivot Quicksort**（平均 `O(n log n)`，不稳定）；对象用 **TimSort**（最坏 `O(n log n)`，稳定） | 原地排序；超大数据量可用 `Arrays.parallelSort`（ForkJoin 并行归并） |
-| `Arrays.binarySearch(a, key)` | **前提：数组已升序排列**，`O(log n)` | 未命中时返回 `-(insertionPoint) - 1`，判断是否存在应写 `idx >= 0` 而非 `idx != -1` |
-| `Arrays.fill(a, val)` / `Arrays.setAll(a, gen)` | 批量填充固定值或按下标函数生成，`O(n)` | 用 `fill` 填充可变对象引用时，所有槽位会指向同一个对象实例 |
+| `Arrays.toString(a)` / `Arrays.deepToString(a)` | 一维 / 多维数组，`O(n)` | 二维及以上数组需用 `deepToString`，否则内层仍打印地址哈希 |
+| `Arrays.equals(a, b)` / `Arrays.deepEquals(a, b)` | 一维 / 多维内容判等，`O(n)` | 逐元素比较内容，多维数组需使用 `deepEquals` |
+| `Arrays.compare(a, b)` / `Arrays.mismatch(a, b)` | 字典序比较 / 找首个不同下标（JDK 9+），`O(n)` | 两个数组完全相同时 `mismatch` 返回 `-1` |
+| `Arrays.sort(a)` | 原始类型用 **Dual-Pivot Quicksort**（平均 `O(n log n)`，不稳定）；对象用 **TimSort**（最坏 `O(n log n)`，稳定） | 原地排序；大数组可选用 `Arrays.parallelSort`（ForkJoin 并行归并） |
+| `Arrays.binarySearch(a, key)` | 要求数组已升序排列，`O(log n)` | 未命中时返回 `-(insertionPoint) - 1`，判存在应写 `idx >= 0` 而非 `idx != -1` |
+| `Arrays.fill(a, val)` / `Arrays.setAll(a, gen)` | 批量填充固定值或按下标函数生成，`O(n)` | 用 `fill` 填充可变对象引用时，所有槽位会共享同一个实例 |
 
-### `Arrays.asList` 的两个常见陷阱
+### `Arrays.asList` 的视图语义与原始数组边界
 
-1. **返回定长视图，不支持增删**：`Arrays.asList("a", "b")` 返回的是 `Arrays` 私有静态内部类，底层直接代理原数组。调用 `set` 会同步修改原数组，而调用 `add` / `remove` 会抛出 `UnsupportedOperationException`。
-2. **传入原始类型数组不会自动装箱拆散**：`int[] data = {1, 2, 3};` 传入 `Arrays.asList(data)` 后，由于泛型参数 `T...` 只能匹配引用类型，整个 `int[]` 被当作单个元素，返回的是长度为 `1` 的 `List<int[]>`，而不是 `List<Integer>`。需要转换时应使用 `Arrays.stream(data).boxed().toList()`。
+`Arrays.asList("a", "b")` 返回的是 `Arrays` 内部实现的定长 `List` 视图，直接代理底层数组。调用 `set` 会同步改写原数组，而调用 `add` 或 `remove` 会抛出 `UnsupportedOperationException`。需要可增删列表时应写成 `new ArrayList<>(Arrays.asList(...))`，需要不可变列表时则优先使用 `List.of(...)`。
 
-### 数组拷贝方式与浅拷贝 / 深拷贝
+另一个容易踩坑的地方是传入原始类型数组。由于泛型可变参数 `T...` 只能匹配引用类型，对 `int[] data = {1, 2, 3};` 调用 `Arrays.asList(data)` 不会把元素逐个装箱拆开，而是把整个 `int[]` 当成单个元素，得到长度为 `1` 的 `List<int[]>`。将原始数组转为包装类列表应使用 `Arrays.stream(data).boxed().toList()`。
 
-Java 复制数组主要有三种标准方式。
+### 数组拷贝方式与浅拷贝、深拷贝
 
-- `System.arraycopy(src, srcPos, dest, destPos, length)`：JVM 原生内置方法（intrinsic），底层直接执行高效内存块拷贝，支持源数组与目标数组重叠时的安全搬移，是 `ArrayList` 扩容和 `Arrays.copyOf` 的底层实现。
-- `Arrays.copyOf(original, newLength)` 与 `Arrays.copyOfRange(original, from, to)`：自动分配新数组并调用 `System.arraycopy`，超长部分补默认值，`copyOfRange` 采用左闭右开区间 `[from, to)`。
-- `arr.clone()`：对一维原始数组与对象数组均可快速创建等长新数组，但只做**浅拷贝**。
+Java 提供三种标准数组复制方式：
 
-对于一维原始类型数组（如 `int[]`），元素本身就是值，浅拷贝后的新数组与原数组完全独立。但对于**二维数组（`int[][]`）或可变对象数组（如 `StringBuilder[]`）**，上述三种方式都只复制最外层的引用槽位，内层行数组或对象仍然共享，修改内层状态会同时影响原数组与副本。深拷贝需要显式逐行或逐元素克隆。
+- **`System.arraycopy(src, srcPos, dest, destPos, length)`**：JVM 内置原生方法（intrinsic），底层执行高效内存块复制，源数组与目标数组区间重叠时也能保证搬移结果正确，是 `ArrayList` 扩容和 `Arrays.copyOf` 的底层实现。
+- **`Arrays.copyOf(original, newLength)` 与 `Arrays.copyOfRange(original, from, to)`**：自动分配新数组并调用 `System.arraycopy`，长度扩展部分补默认值；`copyOfRange` 采用左闭右开区间 `[from, to)`。
+- **`arr.clone()`**：为任意一维原始数组或对象数组创建等长副本。
+
+上述三种方式都只执行**浅拷贝**。对一维原始类型数组（如 `int[]`），槽位中保存的就是数值本身，拷贝后的副本与原数组完全隔离；但对二维数组（`int[][]`）或可变对象数组（如 `StringBuilder[]`），浅拷贝只复制外层引用槽位，内层每一行数组或可变元素依然共享。若需要保存独立快照，必须逐行复制内层数组或逐元素克隆：
 
 ```java title="ArraysUtilityAndCopyDemo.java"
 import java.util.Arrays;
@@ -328,7 +325,7 @@ public class ArraysUtilityAndCopyDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 hit index = 2, miss = -3, insertAt = 2
@@ -338,30 +335,24 @@ shallow : [[99, 2], [3, 4]]
 deep    : [[1, 2], [3, 4]]
 ```
 
-同一个 `char[]` 可以修改，拿它构造出来的字符串却不会跟着变。这个区别在[字符串与文本处理](03-strings-and-text.md)里接着看。
-
-## 注意事项
-
-最后一排可能比其他排少两个座位。遍历第 `row` 排时用 `seats[row].length`，用第一排的长度就有可能越界。
-
-用 `seats.clone()` 留一份选座前的记录也有问题。外层数组虽然换了，里面每一排仍是同一个数组。想保留当时的状态，需要把每一排也复制出来。
+与支持原地改写的 `char[]` 不同，`String` 在构造时会隔离外部字符数组并保持不可变，其底层结构与编码细节见 [字符串与文本处理](03-strings-and-text.md)。
 
 ## 习题
 
-??? question "习题 1　用 JDK 21 模式匹配 switch 重构多分支类型分发"
+??? question "习题 1：用 JDK 21 模式匹配 `switch` 重构多分支类型分发"
 
-    编写方法 `formatCommand(Object cmd)`，使用 JDK 21 模式匹配 `switch` 表达式按以下规则返回规范化文本，且不出现 `NullPointerException`。
+    编写方法 `formatCommand(Object cmd)`，使用 JDK 21 模式匹配 `switch` 表达式按以下规则返回规范化文本，且不触发 `NullPointerException`：
 
     1. `null` 返回 `"NOOP"`；
     2. 空白字符串（`isBlank()` 为 `true`）返回 `"EMPTY_TEXT"`，其余字符串返回 `"TEXT:" + s.trim()`；
     3. 正整数 `Integer` 返回 `"RETRY:" + n`，`<= 0` 的整数返回 `"INVALID_COUNT"`；
     4. 其他类型返回 `"UNSUPPORTED:" + cmd.getClass().getSimpleName()`。
 
-    并说明为什么带 `when` 守卫的 `case String s when s.isBlank()` 不能写在无守卫 `case String s` 之后。
+    同时说明为什么带 `when` 守卫的 `case String s when s.isBlank()` 不能写在无守卫 `case String s` 之后。
 
     ??? note "参考解答"
 
-        `case String s` 会匹配任意非空 `String` 对象。如果它排在 `case String s when s.isBlank()` 前面，后者永远无法到达，触发编译器**支配性错误（Dominated pattern）**。因此更具体的守卫分支必须前置。
+        无守卫的 `case String s` 会匹配任意非空 `String` 实例。若它排在 `case String s when s.isBlank()` 之前，后者永远无法到达，编译器会报支配性错误（Dominated pattern），因此带守卫的分支必须前置：
 
         ```java title="SwitchRefactorExercise.java"
         public class SwitchRefactorExercise {
@@ -385,7 +376,7 @@ deep    : [[1, 2], [3, 4]]
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         NOOP
@@ -396,13 +387,13 @@ deep    : [[1, 2], [3, 4]]
         UNSUPPORTED:Double
         ```
 
-??? question "习题 2　利用 Arrays.binarySearch 的返回值实现有序数组插入"
+??? question "习题 2：利用 `Arrays.binarySearch` 的返回值实现有序数组插入"
 
-    给定已按升序排列的 `int[] sorted` 与待插入值 `int target`，编写方法 `insertSorted(int[] sorted, int target)`，返回一个长度加 1 的新升序数组（若 `target` 已存在则允许插在命中位置）。要求直接利用 `Arrays.binarySearch` 的返回值定位插入下标，并用 `System.arraycopy` 完成两段复制。
+    给定已按升序排列的 `int[] sorted` 与待插入值 `int target`，编写方法 `insertSorted(int[] sorted, int target)`，返回一个长度加 1 的新升序数组（若 `target` 已存在则允许插在命中位置）。要求直接利用 `Arrays.binarySearch` 的返回值计算插入下标，并用 `System.arraycopy` 完成两段复制。
 
     ??? note "参考解答"
 
-        当 `Arrays.binarySearch` 命中时返回非负下标 `idx`。未命中时返回 `-(insertionPoint) - 1`，还原插入点公式为 `pos = (idx >= 0) ? idx : (-idx - 1)`。
+        `Arrays.binarySearch` 命中时返回非负下标 `idx`，未命中时返回 `-(insertionPoint) - 1`，因此插入位置可统一写为 `pos = (idx >= 0) ? idx : (-idx - 1)`：
 
         ```java title="SortedInsertExercise.java"
         import java.util.Arrays;
@@ -429,7 +420,7 @@ deep    : [[1, 2], [3, 4]]
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         insert 25 -> [10, 20, 25, 30, 40]
@@ -438,13 +429,13 @@ deep    : [[1, 2], [3, 4]]
         insert 20 -> [10, 20, 20, 30, 40]
         ```
 
-??? question "习题 3　安全深拷贝包含 null 行的锯齿数组"
+??? question "习题 3：安全深拷贝包含 `null` 行的锯齿数组"
 
-    给定一个可能包含 `null` 行的二维数组 `int[][] matrix = {{1, 2}, null, {3, 4, 5}};`，如果直接写 `matrix[i].clone()` 会在遇到 `null` 行时抛出 `NullPointerException`。请编写工具方法 `deepCopy(int[][] matrix)` 完成安全深拷贝，并验证修改副本元素后原数组保持不变，且 `Arrays.deepEquals` 能正确反映拷贝前后的状态变化。
+    给定可能包含 `null` 行的二维数组 `int[][] matrix = {{1, 2}, null, {3, 4, 5}};`，直接调用 `matrix[i].clone()` 会在遇到 `null` 行时抛出 `NullPointerException`。编写工具方法 `deepCopy(int[][] matrix)` 完成安全深拷贝，验证修改副本元素后原数组不受影响，并用 `Arrays.deepEquals` 检查修改前后的状态变化。
 
     ??? note "参考解答"
 
-        深拷贝外层数组前先处理整个矩阵为 `null` 的情况，循环内对每行判断非 `null` 后再调用 `Arrays.copyOf`。
+        先处理外层矩阵为 `null` 的输入，循环遍历每行时仅在非 `null` 分支调用 `Arrays.copyOf` 复制内层数组：
 
         ```java title="JaggedDeepCopyExercise.java"
         import java.util.Arrays;
@@ -476,7 +467,7 @@ deep    : [[1, 2], [3, 4]]
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         equal before mutate: true

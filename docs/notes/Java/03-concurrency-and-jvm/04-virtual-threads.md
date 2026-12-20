@@ -1,38 +1,36 @@
 # 虚拟线程与结构化并发
 
-四百个任务，每个都要等 40 毫秒。用20 个平台线程分批执行，即使忽略切换开销，也得分成 20 批。把每个任务交给一个虚拟线程，许多等待就可以同时发生。
+在高并发 I/O 服务中，平台线程与操作系统线程的 1:1 绑定关系常常限制系统的并发上限。本文基于 JDK 21 LTS，介绍虚拟线程的 M:N 调度模型、创建 API 与并发限流实践、`synchronized` 固定（Pinning）诊断与替换，以及线程上下文传递与结构化并发机制。虚拟线程（JEP 444）在 JDK 21 中已正式发布，可直接用于生产环境；`ScopedValue`（JEP 446）与 `StructuredTaskScope`（JEP 453）在 JDK 21 仍处于预览阶段，编译和运行时均需添加 `--enable-preview`。
 
-现在把等待换成 40 毫秒的纯计算。四百份计算仍然要占用约 16 秒的 CPU 时间。开再多虚拟线程，也不会给机器多添一个核心。
+## 平台线程瓶颈与虚拟线程调度模型
 
-## 任务在等什么，线程又在等什么
+### 平台线程的资源限制与利特尔法则
 
-### 一个请求占用一个平台线程
+传统 Java 平台线程直接映射到操作系统内核线程。当业务采用“每请求一线程”模型处理数据库查询、RPC 或外部 HTTP 调用时，请求的大部分耗时都消耗在网络等待上，但对应的平台线程在此期间只能处于阻塞状态，无法服务其他请求。
 
-平台线程通常由操作系统调度。如果一个请求的大部分时间都花在等数据库响应上，负责这个请求的平台线程在这期间也没法去接下一个任务。
+并发连接数扩大后，平台线程会从两个方面触及系统瓶颈：
 
-1. 创建平台线程需要预留栈空间。按每个线程预留 1 MiB 估算，5,000 个线程会预留约 5 GiB 地址空间。实际驻留内存还取决于栈用到了多少。
-2. 大量线程反复阻塞和唤醒时，调度和上下文切换也会占用 CPU。
+1. **线程栈内存开销**：每个平台线程需要预留原生调用栈空间。按默认约 1 MiB 估算，创建 5,000 个平台线程会预留约 5 GiB 虚拟地址空间，随着调用深度增长，实际提交的物理页也会持续抬高进程内存占用。
+2. **内核调度与上下文切换开销**：大量线程频繁阻塞和唤醒时，内核态与用户态切换以及 CPU 缓存失效会消耗可观的处理器时间。
 
-可以用利特尔法则估算平均有多少请求还没结束。系统稳定时，平均在途请求数 $L$ 等于平均到达速率 $\lambda$ 乘以平均响应时间 $W$。
+系统在稳态下需要同时承载的并发请求数，可以用利特尔法则（Little's Law）估算——平均在途请求数 $L$ 等于平均到达速率 $\lambda$ 乘以平均响应时间 $W$：
 
 $$
 L = \lambda \times W
 $$
 
-如果每秒到达 10,000 个请求，平均 0.2 秒后返回，系统里平均就有 2,000 个请求处在等待或执行中。
+例如，服务每秒接收 10,000 个请求，平均响应时间为 0.2 秒，那么任意时刻平均有 2,000 个请求处于在途状态。如果每个请求主要在等待下游 I/O 返回，系统真正需要的是足够多的轻量执行单元来承载这些等待，而不是 2,000 个高成本的操作系统线程。反过来，若任务本身是 40 毫秒的纯 CPU 计算，400 份计算无论分配给多少线程，总计算量依然需要约 16 秒的 CPU 时间，虚拟线程不会增加处理器的计算能力。
 
-这些请求不一定同时用到 CPU。虚拟线程的一个用处，就是让大量等待中的任务共用较少的平台线程。
+### M:N 载体线程与 Continuation 卸载机制
 
-### 虚拟线程的 M:N 挂载与卸载机制
+虚拟线程（Virtual Thread，JEP 444）由 JVM 在用户态统一调度，不再与操作系统线程 `1:1` 绑定，而是采用 **M:N 调度模型**：大量（数万乃至数百万）虚拟线程动态挂载到少量平台线程——称为**载体线程（Carrier Thread）**——上执行。
 
-虚拟线程（Virtual Thread，JEP 444）由 JVM 在用户态调度管理，不再与操作系统线程 `1:1` 绑定，而是采用 **M:N 调度模型**：大量（数万乃至数百万）虚拟线程动态挂载到少量平台线程——称为**载体线程（Carrier Thread）**——上执行。
+底层调度由 JDK 内置的 FIFO 模式 `ForkJoinPool` 负责：
 
-底层调度由 JDK 内置的一个 FIFO 模式 `ForkJoinPool` 负责。
-
-- 载体线程池的默认并行度等于 `Runtime.getRuntime().availableProcessors()`，可通过系统属性 `-Djdk.virtualThreadScheduler.parallelism` 调整，最大载体线程数由 `-Djdk.virtualThreadScheduler.maxPoolSize`（默认 `256`）限制。
-- 每个虚拟线程的执行状态由 JVM 内部的 **Continuation（续体）** 承载，其调用栈帧以轻量对象形式存放在 **Java 堆**中，初始仅占用数百字节，随调用深度按需扩缩容。
-- 当虚拟线程执行 JDK 已适配的阻塞操作（如网络 Socket I/O、文件 I/O、`Thread.sleep`、`LockSupport.park`、`ReentrantLock.lock`、`BlockingQueue.take`、`Semaphore.acquire`、`Object.wait` 以外的大多数 JUC 阻塞点）时，JVM 会**自动卸载（Unmount）**该虚拟线程：将其当前栈帧复制到堆上的 Continuation 对象中，并立刻释放载体线程去执行队列里的下一个就绪虚拟线程。
-- 当 I/O 事件就绪或定时到期时，调度器将虚拟线程重新提交至载体线程池，**重新挂载（Mount）**到任意空闲载体线程上恢复执行。同一虚拟线程在两次阻塞前后可能运行在不同的载体线程上，因此业务代码不应依赖底层载体线程的身份或亲和性。
+- 载体线程池的默认并行度等于 `Runtime.getRuntime().availableProcessors()`，可通过 `-Djdk.virtualThreadScheduler.parallelism` 调整，最大载体线程数由 `-Djdk.virtualThreadScheduler.maxPoolSize`（默认 `256`）限制；
+- 每个虚拟线程的执行状态保存在 JVM 内部的 **Continuation（续体）** 中，其调用栈帧以轻量对象形式存放在 **Java 堆**中，初始仅占用数百字节，随调用深度按需扩缩容；
+- 当虚拟线程执行 JDK 已适配的阻塞操作（如网络 Socket I/O、文件 I/O、`Thread.sleep`、`LockSupport.park`、`ReentrantLock.lock`、`BlockingQueue.take`、`Semaphore.acquire` 等）时，JVM 会**自动卸载（Unmount）**该虚拟线程：将其当前栈帧保存到堆上的 Continuation 对象中，并立刻释放载体线程去执行队列里的下一个就绪虚拟线程；
+- 当 I/O 事件就绪或定时到期时，调度器将虚拟线程重新提交至载体线程池，**重新挂载（Mount）**到任意空闲载体线程上恢复执行。同一虚拟线程在两次阻塞前后可能运行在不同的载体线程上，业务代码不应依赖底层载体线程的身份或 CPU 亲和性。
 
 ```mermaid
 flowchart LR
@@ -44,34 +42,34 @@ flowchart LR
     POOL -->|"分配空闲载体"| C2
 ```
 
-### 平台线程与虚拟线程核心差异
+### 平台线程与虚拟线程对比
 
 | 对比维度 | 平台线程（Platform Thread） | 虚拟线程（Virtual Thread） |
 | :--- | :--- | :--- |
 | 底层映射 | 与 OS 内核线程 `1:1` 绑定 | JVM 用户态管理，与载体线程 `M:N` 映射 |
-| 栈内存 | 需要预留原生线程栈空间 | 栈帧可存放在堆上的栈块里，按需增长 |
-| 创建与切换成本 | 涉及系统调用与内核态切换，开销高 | 纯用户态对象分配与栈帧拷贝，微秒级创建与切换 |
-| 守护线程属性 | 默认非守护，可由 `setDaemon` 修改 | **恒为守护线程**（`isDaemon() == true`），无法阻止 JVM 退出 |
+| 栈内存 | 预留固定上限的原生线程栈空间 | 栈帧作为堆上栈块存储，按需动态扩缩 |
+| 创建与切换成本 | 涉及系统调用与内核调度，成本较高 | 用户态对象分配与栈帧拷贝，微秒级创建与切换 |
+| 守护线程属性 | 默认非守护，可通过 `setDaemon` 修改 | 恒为守护线程（`isDaemon() == true`），无法阻止 JVM 退出 |
 | 线程优先级 | 可设置 `1`～`10` | 固定为 `Thread.NORM_PRIORITY`（`5`），调用 `setPriority` 无效 |
-| 创建方式 | 可以在线程池里重复使用工作线程 | 通常一个任务创建一个虚拟线程 |
-| 适用负载 | CPU 密集计算、固定资源隔离 | 高并发阻塞 I/O（HTTP、RPC、JDBC、消息队列消费） |
+| 复用策略 | 通过线程池长期复用工作线程 | 通常为每个任务创建新虚拟线程，无需池化 |
+| 适用负载 | CPU 密集计算、固定资源隔离 | 高并发阻塞 I/O（HTTP、RPC、JDBC、消息消费） |
 
-## JDK 21 创建 API 与工程使用原则
+## JDK 21 虚拟线程 API 与并发限流
 
-### 四种标准创建入口
+### 常用创建与执行入口
 
-JDK 21 在 `java.lang.Thread` 与 `java.util.concurrent.Executors` 中提供了简洁的虚拟线程构建器与执行器 API。
+JDK 21 在 `java.lang.Thread` 与 `java.util.concurrent.Executors` 中提供了创建和管理虚拟线程的标准入口：
 
-- **`Thread.startVirtualThread(Runnable)`**：最简快捷入口，直接启动一个匿名虚拟线程。
-- **`Thread.ofVirtual()`**：返回 `Thread.Builder.OfVirtual`，支持链式配置命名规则（如 `.name("order-vt-", 0)` 自动递增编号）、未捕获异常处理器、`unstarted(Runnable)` 延迟启动以及生成 `ThreadFactory`（`.factory()`）。
-- **`Executors.newVirtualThreadPerTaskExecutor()`**：为每个提交的任务启动一个全新的无界虚拟线程。自 JDK 19 起，`ExecutorService` 实现了 `AutoCloseable`，将其放入 `try-with-resources` 语句块时，`close()` 会自动等待所有已提交任务执行结束（行为等同于有序 `shutdown` + `awaitTermination`）。
-- **`Thread.isVirtual()`**：在运行期判断任意 `Thread` 实例是否为虚拟线程，便于框架层做观测或分支适配。
+- **`Thread.startVirtualThread(Runnable)`**：直接启动一个匿名虚拟线程，适合轻量一次性任务；
+- **`Thread.ofVirtual()`**：返回 `Thread.Builder.OfVirtual`，支持链式配置递增命名规则（如 `.name("order-vt-", 0)`）、未捕获异常处理器、延迟启动（`unstarted(Runnable)`）以及生成 `ThreadFactory`（`.factory()`）；
+- **`Executors.newVirtualThreadPerTaskExecutor()`**：为每个提交的任务启动一个独立虚拟线程。自 JDK 19 起，`ExecutorService` 实现了 `AutoCloseable`，配合 `try-with-resources` 使用时，`close()` 会等待所有已提交任务结束（行为相当于有序 `shutdown` 加 `awaitTermination`）；
+- **`Thread.isVirtual()`**：在运行期检查任意 `Thread` 实例是否为虚拟线程，方便框架层做监控埋点或路径分支。
 
-### 为什么不池化虚拟线程：用 `Semaphore` 做并发限流
+### 为什么不池化虚拟线程：以 `Semaphore` 保护下游
 
-使用平台线程时，线程池同时承担了两项职责：**复用昂贵的线程对象**与**限制对下游资源的并发访问量**。切换至虚拟线程后，第一项职责已不再存在——创建一个虚拟线程的开销与创建一个普通 Java 对象接近，将其放进固定池不仅失去虚拟线程的弹性优势，还容易引入旧的 `ThreadLocal` 状态残留。
+在平台线程时代，线程池同时承担两项职责：**复用昂贵的线程对象**与**限制下游资源的并发访问量**。切换到虚拟线程后，创建线程的开销已经接近普通对象，继续把虚拟线程放进固定大小线程池不仅失去弹性并发的优势，还容易残留 `ThreadLocal` 上下文状态。
 
-若需要保护下游数据库连接池、第三方限频 API 或内存缓冲（例如最多允许 20 个并发查询进入数据库），正确做法仍然是**每请求创建一个虚拟线程**，同时在访问受限资源的边界处使用 `java.util.concurrent.Semaphore` 实施并发度控制（`ReentrantLock` 与 `Semaphore` 原理见 [JUC 锁、AQS 与并发容器](02-juc-locks-and-collections.md)，传统线程池参数见 [线程池与 CompletableFuture](03-executors-and-async.md)）。
+另一方面，虚拟线程并不会扩大下游系统的容量。假设数据库连接池只有 20 个连接，即使同时启动 400 个虚拟线程查库，同一时刻仍只能有 20 个任务拿到连接。若要保护数据库连接池、限频外部接口或固定大小的内存缓冲，应当保留“每任务一个虚拟线程”的模式，而在访问受限资源的边界处通过 `java.util.concurrent.Semaphore` 实施并发度控制（`ReentrantLock` 与 `Semaphore` 的底层机制见 [JUC 锁、AQS 与并发容器](02-juc-locks-and-collections.md)，传统线程池参数配置见 [线程池与 CompletableFuture](03-executors-and-async.md)）：
 
 ```java title="VirtualThreadBasicsDemo.java"
 import java.time.Duration;
@@ -127,7 +125,7 @@ public class VirtualThreadBasicsDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 platform: name=pt-0, isVirtual=false, isDaemon=false, priority=5
@@ -137,15 +135,13 @@ first result    : task-1 (virtual=true)
 peak concurrency: 3
 ```
 
-由于虚拟线程默认是守护线程，如果直接在 `main` 线程中用 `Thread.startVirtualThread(...)` 启动后台任务而不调用 `join()` 或通过 `try (var ex = Executors.newVirtualThreadPerTaskExecutor())` 等待，主线程返回后 JVM 会直接退出并终止未完成的虚拟线程。
+由于虚拟线程始终是守护线程，如果在 `main` 线程中仅用 `Thread.startVirtualThread(...)` 启动后台任务而不调用 `join()` 或使用 `try-with-resources` 等待执行器关闭，主线程返回后 JVM 会立刻退出并中止尚未完成的虚拟线程。
 
-## 高并发 I/O 场景优势与适用边界
+## 高并发 I/O 吞吐特征与适用边界
 
-### 把等待时间重叠起来
+### 阻塞等待重叠实验
 
-这里用 `Thread.sleep(40)` 代替一次阻塞等待，观察两组任务各要等多少轮。
-
-两组各跑 400 个任务。一组共用 20 个平台线程，另一组每个任务都用一个虚拟线程。
+下面的实验用 `Thread.sleep(40)` 模拟每次 40 毫秒的阻塞 I/O 等待，对比 400 个任务在 20 线程固定平台线程池与每任务虚拟线程执行器下的总耗时：
 
 ```java title="VirtualThreadIoThroughputDemo.java"
 import java.time.Duration;
@@ -190,7 +186,7 @@ public class VirtualThreadIoThroughputDemo {
 }
 ```
 
-**一次输出**（耗时取决于机器和当时的负载）
+典型输出（具体数值随运行环境波动）：
 
 ```text
 tasks          : 400 (40 ms blocking I/O each)
@@ -198,35 +194,37 @@ fixedPool(20)  : 896 ms
 virtualThreads : 51 ms
 ```
 
-用 20 个平台线程分批处理，单是等待就要花掉大约 800 毫秒。换成虚拟线程，许多等待可以重叠。这个程序用 `sleep` 模拟等待，没有服务器限流、网络拥塞或连接池排队，实际的 [HTTP 请求](../02-core-libraries/06-networking-and-http.md)还会受到这些条件限制。
+20 个平台线程处理 400 个各耗时 40 毫秒的任务，至少要分成 20 轮串行等待，总耗时在 800 毫秒以上；虚拟线程将这 400 段等待重叠在同一次时间窗口内完成，总耗时只比单次等待略多。实际发起 [HTTP 请求](../02-core-libraries/06-networking-and-http.md) 时，整体吞吐还会受到对端限流、网络拥塞和本地连接池排队的共同制约。
 
-### 哪些任务不太适合虚拟线程
+### 不适合使用虚拟线程的负载
 
-- **纯 CPU 密集型计算**（加密哈希、矩阵乘法、视频编解码、大规模压缩）：任务执行期间几乎不触发卸载点，不仅无法从虚拟线程获得加速，还会在载体线程间增加无意义的调度开销。此类任务仍应交由与 CPU 核心数匹配的平台线程池或 `ForkJoinPool` 处理。
-- **长时间紧密自旋循环**：JDK 21 的虚拟线程调度器以**协作式卸载**为主，尚未引入强制时间片抢占。如果某个虚拟线程陷入数秒的纯计算死循环，它会持续占据一个载体线程，拖慢同一调度器上其他虚拟线程的响应。
-- **低并发、低延迟场景**：若服务本身并发连接数长期低于几十且无扩展压力，传统平台线程池已足够稳定，无需盲目迁移。
+虚拟线程改善的是高并发阻塞 I/O 的吞吐，而不是单任务计算速度。遇到以下几类负载时，通常应保留平台线程池：
 
-## `synchronized` 固定（Pinning）问题与 `ReentrantLock` 替代
+- **纯 CPU 密集型计算**（加密哈希、矩阵乘法、音视频编解码、大块数据压缩）：任务运行期间几乎不触发卸载点，切换为虚拟线程既不能缩短总耗时，还会多出一层调度开销，仍应交由规模与 CPU 核心数匹配的平台线程池或 `ForkJoinPool` 隔离执行；
+- **长时间紧密循环计算**：JDK 21 的虚拟线程调度以协作式卸载为主，不进行时间片抢占。若某个虚拟线程持续执行数秒不间断的纯计算循环，它会一直占用当前载体线程，拉长同一调度池中其他虚拟线程的排队延迟；
+- **低并发、无扩展压力的服务**：如果系统的峰值并发长期只有几十个连接，传统平台线程池足够简单稳定，不必为了追新盲目迁移。
 
-### 为什么会发生载体线程固定
+## `synchronized` 固定问题与 `ReentrantLock` 替代
 
-在 **JDK 21** 的虚拟线程实现中，绝大多数 JDK 阻塞 API 都支持将虚拟线程从载体线程卸载，但存在两类例外会导致虚拟线程被**固定（Pinned）**在当前载体线程上，直到阻塞解除才能释放载体。
+### 载体线程固定的触发条件
 
-1. **在 `synchronized` 方法或代码块内部执行阻塞操作**（例如在 `synchronized` 块中发起 HTTP/DB 请求、执行 `Thread.sleep` 或获取另一把阻塞锁）。原因在于 JDK 21 的 JVM 监视器（Object Monitor）在底层直接绑定到操作系统载体线程的身份标识，Continuation 无法在持有 Monitor 栈帧时安全卸载到堆上。
+在 JDK 21 的虚拟线程实现中，绝大多数 JDK 阻塞 API 都会正常卸载虚拟线程，但遇到两种情况时，虚拟线程会被**固定（Pinned）**在当前载体线程上，直到阻塞结束才能释放载体：
+
+1. **在 `synchronized` 方法或代码块内部执行阻塞操作**（例如在 `synchronized` 块里发起 HTTP/DB 请求、调用 `Thread.sleep` 或阻塞获取另一把锁）。在 JDK 21 中，JVM 的对象监视器（Object Monitor）在底层直接记录操作系统载体线程的身份，Continuation 无法在持有监视器栈帧时安全卸载到堆上。
 2. **在执行 JNI 本地方法或外部函数（Foreign Function）期间发生阻塞**。
 
-如果临界区内只是极短的纯内存操作（如更新几个字段、读写一个 `Map`），虚拟线程根本不会在锁内阻塞，或者耗时在微秒级，这种短时固定通常对吞吐影响微乎其微。真正危险的是**长时间且跨 I/O 的 `synchronized` 临界区**：当并发到达的虚拟线程数量超过载体线程数时，所有载体线程全部被钉死在阻塞点上，不仅竞争同一把锁的任务串行化，连**完全无关的其他虚拟线程**也会因为没有空闲载体而集体停滞。
+如果 `synchronized` 临界区内只是几行纯内存读写（例如更新计数或操作内存 `Map`），虚拟线程不会在锁内长时间阻塞，这类极短的持有通常不会对吞吐造成明显影响。真正需要排查的是**跨阻塞 I/O 的长耗时 `synchronized` 临界区**：当同时进入该路径的虚拟线程数量超过载体线程总数时，所有载体线程会被全部占满，不仅竞争同一把锁的任务串行化，连完全不涉及该锁的其他虚拟线程也会因为无可用载体线程而集体停滞。
 
-### 诊断工具与 `ReentrantLock` 改造
+### 诊断手段与 `ReentrantLock` 改造
 
-在 JDK 21 中，可通过以下两种方式发现应用及第三方依赖（如旧版 JDBC 驱动、连接池、日志组件）中的固定热点。
+在 JDK 21 中，可通过两种手段定位业务代码或第三方依赖（如旧版 JDBC 驱动、连接池、日志组件）中的固定热点：
 
-- **JVM 诊断参数**：启动时添加 `-Djdk.tracePinnedThreads=short`（仅打印固定点关键栈帧）或 `-Djdk.tracePinnedThreads=full`（打印完整调用栈），一旦发生固定即向标准输出打印诊断信息。
-- **JFR 事件监控**：生产环境推荐使用低开销的 JDK Flight Recorder，关注 `jdk.VirtualThreadPinned` 事件（默认只记录持续超过 `20 ms` 的固定事件，见 [垃圾回收与性能诊断](06-gc-and-jvm-tuning.md)）。
+- **JVM 诊断参数**：压测或本地复现时添加 `-Djdk.tracePinnedThreads=short`（仅打印触发固定的关键栈帧）或 `-Djdk.tracePinnedThreads=full`（打印完整调用栈），发生固定时会直接输出到标准输出；
+- **JFR 事件监控**：生产环境优先使用低开销的 JDK Flight Recorder，关注 `jdk.VirtualThreadPinned` 事件（默认记录持续超过 `20 ms` 的固定，采集方式见 [垃圾回收与性能诊断](06-gc-and-jvm-tuning.md)）。
 
-修复方式是将跨阻塞 I/O 的 `synchronized` 替换为 `java.util.concurrent.locks.ReentrantLock`。`ReentrantLock` 基于 Java 层的 AQS 与 `LockSupport.park` 实现，阻塞与持锁期间不绑定 OS 载体线程，虚拟线程可以正常卸载并让出载体。
+修复跨 I/O 固定问题的直接方式，是将 `synchronized` 替换为 `java.util.concurrent.locks.ReentrantLock`。`ReentrantLock` 基于 Java 层的 AQS 与 `LockSupport.park` 实现，阻塞和持锁期间不绑定操作系统载体线程，虚拟线程可以正常卸载。
 
-下面将载体线程数固定为 `2`（`-Djdk.virtualThreadScheduler.parallelism=2`），启动 `4` 个虚拟线程，**每个线程持有各自独立的锁**并阻塞 `80 ms`，直观察看 `synchronized` 固定与 `ReentrantLock` 卸载的区别。
+下面的对照实验把载体线程并行度限制为 `2`（`-Djdk.virtualThreadScheduler.parallelism=2`），启动 `4` 个虚拟线程，**每个线程持有各自独立的锁**并阻塞 `80 ms`，观察 `synchronized` 固定与 `ReentrantLock` 卸载在耗时上的差别：
 
 ```java title="PinningComparisonDemo.java"
 import java.time.Duration;
@@ -283,11 +281,14 @@ public class PinningComparisonDemo {
 }
 ```
 
-```bash
+编译并附带载体并行度与固定追踪参数运行：
+
+```sh
+javac --release 21 PinningComparisonDemo.java
 java -Djdk.virtualThreadScheduler.parallelism=2 -Djdk.tracePinnedThreads=short PinningComparisonDemo
 ```
 
-**一次输出**（线程名、栈帧和耗时可能不同）
+典型输出（线程编号、载体线程名与耗时随运行环境波动）：
 
 ```text
 VirtualThread[#20]/runnable@ForkJoinPool-1-worker-1 reason:MONITOR
@@ -296,38 +297,36 @@ synchronized (4 independent locks, 2 carriers): 178 ms
 ReentrantLock (4 independent locks, 2 carriers): 85 ms
 ```
 
-四个任务各用一把锁，彼此没有争抢。第一组的两个载体线程都陪着虚拟线程一起等，后两个任务只好再等一轮。第二组在 `sleep` 期间可以卸载，空出来的载体线程能继续接手别的任务。
+四个任务各自持有独立锁，彼此并无锁竞争。使用 `synchronized` 时，前两个虚拟线程在 `sleep` 期间把仅有的两个载体线程全部钉住，后两个任务只能等前一批结束再运行，总耗时接近两轮（约 160 ms 以上）；换成 `ReentrantLock` 后，四个任务在 `sleep` 期间都能卸载让出载体线程，一轮即可全部完成。
 
-> 这个现象和 JDK 版本有关。[JEP 491](https://openjdk.org/jeps/491) 在 JDK 24 改变了虚拟线程持有监视器时的行为。对照实验前先确认 `java -version`。
+> 监视器固定行为与 JDK 版本直接相关。[JEP 491](https://openjdk.org/jeps/491) 已在 JDK 24 中重构了对象监视器实现，使虚拟线程在 `synchronized` 块内阻塞时也能卸载。复现该现象或评估升级收益前，先用 `java -version` 确认实际运行时版本。
 
-## `ThreadLocal` 内存风险与 `ScopedValue`
+## `ThreadLocal` 内存开销与 `ScopedValue`
 
-### 虚拟线程多了以后，ThreadLocal 占多少内存
+### 大规模虚拟线程下的 `ThreadLocal` 风险
 
-在固定 200 个平台线程的旧服务中，开发者经常使用 `ThreadLocal` 实现两类需求：一是传递请求上下文（TraceId、用户身份、租户信息），二是缓存非线程安全或构造昂贵的对象（如 `SimpleDateFormat`、大型 `byte[]` 缓冲）。
+在固定 200 个平台线程的传统服务中，`ThreadLocal` 常被用于两类用途：向下透传请求上下文（TraceId、用户身份、租户标识），以及缓存非线程安全或创建成本较高的对象（如 `SimpleDateFormat`、大型 `byte[]` 缓冲）。
 
-进入数万甚至数十万虚拟线程时代后，传统 `ThreadLocal` 会暴露出明显缺陷。
+当并发执行单元扩展到数万甚至数十万虚拟线程后，传统 `ThreadLocal` 会带来三方面负担：
 
-1. **内存放大与缓存失效**：每个虚拟线程都拥有独立的 `ThreadLocalMap`，且虚拟线程用完即销毁而非复用。如果沿用“在 `ThreadLocal` 里缓存 64 KiB 缓冲区”的旧习惯，10 万个并发虚拟线程就会瞬间多占 `6.4 GiB` 堆内存，而且缓存命中率几乎为零。
-2. **不受控的可变性与泄漏风险**：调用链上任何深层方法都可以调用 `ThreadLocal.set(...)` 篡改上游上下文。若缺少 `finally { tl.remove(); }`，在长生命周期线程或异步转发中还会拖长对象存活时间。
-3. **`InheritableThreadLocal` 拷贝成本**：每派生一个子虚拟线程，JVM 都需要把父线程 `InheritableThreadLocal` 中的条目浅拷贝一份到子线程，导致大规模扇出（Fan-out）时的内存与 GC 压力激增。
+1. **内存放大与缓存失效**：每个虚拟线程都维护独立的 `ThreadLocalMap`，并且用完即销毁。如果仍沿用“在 `ThreadLocal` 中缓存 64 KiB 缓冲区”的写法，10 万个并发虚拟线程就会额外占用约 `6.4 GiB` 堆内存，而且对象几乎没有复用机会。
+2. **可变状态与清理疏漏**：调用链中任意深层方法都能调用 `set(...)` 修改上游放入的值；一旦遗漏 `finally { tl.remove(); }`，就会延长无用对象的存活时间。
+3. **`InheritableThreadLocal` 的扇出拷贝开销**：每派生一个子虚拟线程，JVM 都必须把父线程 `InheritableThreadLocal` 中的条目逐一浅拷贝到子线程，大规模并行扇出时会明显抬高内存分配与 GC 压力。
 
-在 JDK 21 正式 API 中，仍可遵循两条约束：禁止用 `ThreadLocal` 缓存昂贵大对象。
+在 JDK 21 正式 API 范围内继续使用 `ThreadLocal` 时，不要再用它缓存大对象或重量级工具实例，仅用于轻量请求上下文时也务必在 `finally` 中及时 `remove()`。若某类虚拟线程明确不需要普通 `ThreadLocal`，可在构造时调用 `Thread.ofVirtual().allowSetThreadLocals(false)` 禁止写入（后续调用 `set` 将抛出 `UnsupportedOperationException`）。
 
-若某类任务完全不需要普通 `ThreadLocal`，甚至可以通过 `Thread.ofVirtual().allowSetThreadLocals(false)` 显式禁止（调用 `set` 将抛出 `UnsupportedOperationException`）。
+### 作用域值 `ScopedValue`（JDK 21 预览）
 
-### `ScopedValue`（JDK 21 预览特性，JEP 446）
+为解决不可变上下文的向下透传问题，JDK 21 引入了预览特性 `java.lang.ScopedValue`（JEP 446，需启用 `--enable-preview`；该特性经多轮预览后已在 JDK 25 JEP 506 中正式发布）。`ScopedValue` 将上下文值绑定到明确的词法作用域，离开作用域后自动解绑。
 
-针对不可变上下文的向下透传，JDK 21 引入了预览特性 `java.lang.ScopedValue`（需在编译与运行时添加 `--enable-preview`。该 API 历经多轮预览，已在 JDK 25 JEP 506 中正式定稿）。它把上下文值严格绑定到一段**有限的词法执行作用域**内。
-
-| 特性维度 | `ThreadLocal` / `InheritableThreadLocal` | `ScopedValue`（JDK 21 预览） |
+| 对比维度 | `ThreadLocal` / `InheritableThreadLocal` | `ScopedValue`（JDK 21 预览） |
 | :--- | :--- | :--- |
-| 数据可变性 | 可变，任意下游代码可调用 `set` 覆盖 | **不可变**，只允许在内层作用域做遮蔽重绑定（Rebinding） |
-| 生命周期边界 | 依赖人工 `remove()`，易遗漏导致内存泄漏 | 自动绑定到 `where(...).run/call(...)` 作用域，退出即失效 |
+| 数据可变性 | 可变，任意下游代码均可调用 `set` 覆盖 | 不可变，仅允许在内层作用域做遮蔽重绑定（Rebinding） |
+| 生命周期边界 | 依赖人工 `remove()`，遗漏容易造成对象滞留 | 绑定在 `where(...).run/call(...)` 作用域内，退出即失效 |
 | 父子线程共享 | `InheritableThreadLocal` 逐条浅拷贝，开销 `O(k)` | 配合 `StructuredTaskScope` 零拷贝只读共享，开销 `O(1)` |
-| 内存与优化 | 每个线程维护独立散列表 | 轻量单向链表节点，更利于 JIT 常量折叠与虚拟线程扩展 |
+| 底层结构与优化 | 每线程维护独立散列表 | 轻量单向链表节点，利于 JIT 优化与海量虚拟线程扩展 |
 
-下面演示 `ScopedValue` 的链式绑定、嵌套作用域重绑定以及退出作用域后自动失效的行为（需使用 `javac --release 21 --enable-preview` 与 `java --enable-preview` 运行）。
+下面的示例演示 `ScopedValue` 的链式绑定、内层重绑定以及退出作用域后的自动解绑行为：
 
 ```java title="ScopedValuePreviewDemo.java"
 import java.lang.ScopedValue;
@@ -358,12 +357,14 @@ public class ScopedValuePreviewDemo {
 }
 ```
 
-在 JDK 21 下编译和运行这段预览代码时，两条命令都要加 `--enable-preview`。
+在 JDK 21 下编译与运行预览特性代码时，两条命令都需要带上 `--enable-preview`：
 
 ```sh
 javac --release 21 --enable-preview ScopedValuePreviewDemo.java
 java --enable-preview ScopedValuePreviewDemo
 ```
+
+输出：
 
 ```text
 outer  -> trace=tr-9021, tenant=acme-prod
@@ -373,27 +374,27 @@ return -> tr-9021@acme-prod
 bound outside scope? false
 ```
 
-在作用域之外调用 `TRACE_ID.get()` 会直接抛出 `NoSuchElementException`，因此调用前如果不确定是否已绑定，可使用 `isBound()` 或 `orElse("default")` 安全读取。
+在未绑定的作用域之外直接调用 `TRACE_ID.get()` 会抛出 `NoSuchElementException`。如果不确定当前调用栈是否已绑定上下文，可先检查 `isBound()` 或使用 `orElse("default")` 读取默认值。
 
-## `StructuredTaskScope` 结构化并发简介（JDK 21 预览）
+## 结构化并发与 `StructuredTaskScope`（JDK 21 预览）
 
-### 传统 `ExecutorService` 的非结构化缺陷
+### 传统 `ExecutorService` 的生命周期隐患
 
-当一个请求需要并行调用“查询用户信息”和“查询订单列表”两个下游接口时，如果使用传统的 `ExecutorService.submit()` 与 `Future.get()`，任务的生命周期与代码结构是割裂的。
+当一个入口请求需要并行调用“查询用户信息”和“查询订单列表”两个下游接口时，使用传统的 `ExecutorService.submit()` 与 `Future.get()` 容易使子任务生命周期与代码结构脱节：
 
-- 若订单查询在第 `15 ms` 就快速失败抛出异常，而代码先阻塞在 `userFuture.get()` 上，父线程要白白多等用户查询完成才能感知失败；
-- 即使先感知到失败并抛出异常，如果不手工逐个 `cancel(true)`，另一个已经发出的子任务依然会在后台继续运行，形成**线程泄漏（Thread Leak）**并浪费下游资源；
-- 若父线程本身被外部超时中断，已提交到线程池的子任务不会自动联动中断；
-- 线程转储（Thread Dump）中无法直观看到“谁派生了谁”的父子层级树。
+- 如果订单查询在第 15 ms 就快速失败抛出异常，而主线程先阻塞在 `userFuture.get()` 上，就需要白白等待用户查询完成后才能感知这次失败；
+- 即使先捕获到失败并抛出异常，若未手工逐一 `cancel(true)`，其他已经发出的子任务仍会在后台继续运行，形成**线程泄漏（Thread Leak）**并浪费下游配额；
+- 当父线程因外部超时被中断时，已经提交到线程池的子任务不会自动联动取消；
+- 常规线程转储中看不到“父任务派生子任务”的层级归属，排查卡死链路较费力。
 
-### 结构化并发模型与两种内置关闭策略
+### `StructuredTaskScope` 与内置关闭策略
 
-**结构化并发（Structured Concurrency，JDK 21 预览特性，JEP 453）**借鉴结构化编程思想，要求：**如果一个任务拆分为多个并发子任务，那么这些子任务必须在同一个词法作用域（`try-with-resources`）内全部汇合或取消，绝不越界逃逸到父作用域之外。**
+**结构化并发（Structured Concurrency，JDK 21 预览特性，JEP 453）**将结构化控制的约束引入并发编程：如果一个任务拆分为多个并发子任务，这些子任务必须在同一个词法作用域（`try-with-resources`）内全部汇合或取消，不能越过边界继续存活。
 
-JDK 21 提供 `java.util.concurrent.StructuredTaskScope`（预览 API，需 `--enable-preview`），默认每个 `fork(...)` 都在一个新的虚拟线程中执行子任务，并内置两种高频协调策略。
+JDK 21 的 `java.util.concurrent.StructuredTaskScope` 默认为每次 `fork(...)` 创建一个虚拟线程，并内置两种常用协调策略：
 
-1. **`StructuredTaskScope.ShutdownOnFailure`**（全成功聚合 / InvokeAll）：任意一个子任务失败抛出异常，作用域立刻取消其余尚未完成的子任务（通过中断其虚拟线程）。调用 `scope.join().throwIfFailed()` 汇合结果并向上传播首个异常。
-2. **`StructuredTaskScope.ShutdownOnSuccess<T>`**（竞速取快 / InvokeAny）：只要第一个子任务成功返回结果，作用域立刻取消其余较慢的子任务。调用 `scope.join()` 后通过 `scope.result()` 获取胜出结果。
+1. **`StructuredTaskScope.ShutdownOnFailure`**（全成功聚合）：任意一个子任务抛出异常，作用域立刻通过中断取消其余尚未完成的子任务；调用 `scope.join().throwIfFailed()` 汇合结果并向上传播首个异常。
+2. **`StructuredTaskScope.ShutdownOnSuccess<T>`**（竞速取快）：只要第一个子任务成功返回结果，作用域立刻取消其余较慢的子任务；调用 `scope.join()` 后通过 `scope.result()` 获取胜出结果。
 
 ```mermaid
 flowchart TD
@@ -401,10 +402,10 @@ flowchart TD
     PARENT -->|"fork()"| SUB2["子虚拟线程 2: fetchOrders (15ms 抛出异常)"]
     SUB2 -->|"触发 ShutdownOnFailure"| CANCEL["自动中断取消子虚拟线程 1"]
     CANCEL -->|"join() 快速返回"| THROW["throwIfFailed() 抛出 ExecutionException"]
-    THROW -->|"close() 保证全部子线程终止"| EXIT["离开作用域，无孤儿线程泄漏"]
+    THROW -->|"close() 等待全部子线程终止"| EXIT["离开作用域，无孤儿线程残留"]
 ```
 
-另外，进入 `StructuredTaskScope` 时，外层线程绑定的 `ScopedValue` 会自动向作用域内所有 `fork` 出的子虚拟线程零拷贝共享，并且通过 `jcmd <pid> Thread.dump_to_file -format=json` 生成的线程转储能够清晰呈现作用域的父子嵌套树。
+进入 `StructuredTaskScope` 后，外层绑定的 `ScopedValue` 会自动向作用域内所有 `fork` 出的子虚拟线程零拷贝共享；同时，使用 `jcmd <pid> Thread.dump_to_file -format=json` 导出的线程转储会按作用域保留父子嵌套结构。
 
 ```java title="StructuredTaskScopePreviewDemo.java"
 import java.time.Duration;
@@ -465,12 +466,14 @@ public class StructuredTaskScopePreviewDemo {
 }
 ```
 
-在 JDK 21 下编译和运行这段预览代码时，两条命令都要加 `--enable-preview`。
+同样需要在编译与运行时附带 `--enable-preview`：
 
 ```sh
 javac --release 21 --enable-preview StructuredTaskScopePreviewDemo.java
 java --enable-preview StructuredTaskScopePreviewDemo
 ```
+
+输出：
 
 ```text
 normal   : Dashboard[user=Alice, orders=[ORD-101, ORD-102]]
@@ -478,37 +481,31 @@ failed   : order-service unavailable
 fastest  : mirror-fast
 ```
 
-> `StructuredTaskScope` 与 `ScopedValue` 在 JDK 21 中均属于**预览 API**（需要启用 `--enable-preview` 且在后续版本中 API 签名存在小幅演进，例如 JDK 25 的 `StructuredTaskScope.open(...)` 工厂方法调整）。如果生产服务严格停留在 JDK 21 LTS 且不允许开启预览参数，应坚持使用正式 API `Executors.newVirtualThreadPerTaskExecutor()` 搭配 `Semaphore`、`CompletableFuture` 或显式取消逻辑。在允许预研或计划升级后续 LTS 的项目中，可提前按结构化并发的边界组织并发扇出代码。
-
-## 注意事项
-
-假设连接池只有 20 个连接，同时启动 400 个虚拟线程查询数据库，仍然只能有 20 个任务同时拿到连接。要限制下游并发量，可以在访问资源的位置用信号量设置上限。
-
-这里讨论的是 JDK 21。普通虚拟线程已经可以直接使用，文中的 `ScopedValue` 和 `StructuredTaskScope` 实验需要额外的预览参数。
+> 在 JDK 21 LTS 中，普通虚拟线程已正式稳定可用，而 `StructuredTaskScope` 与 `ScopedValue` 仍属于预览 API，且在后续版本中存在接口调整（例如 JDK 25 中 `StructuredTaskScope.open(...)` 的工厂方法演进）。如果生产环境停留在 JDK 21 且不启用 `--enable-preview`，应使用正式 API `Executors.newVirtualThreadPerTaskExecutor()` 配合 `Semaphore`、`CompletableFuture` 或显式取消逻辑；在预研或计划升级后续版本的代码中，可以先按结构化边界组织并发扇出。
 
 ## 习题
 
-??? question "习题 1　虚拟线程与下游限流的正确并发建模"
+??? question "习题 1：虚拟线程与下游限流的并发建模"
 
-    某微服务升级到 JDK 21 后，研发人员准备将原本用于调用下游支付网关的固定线程池 `Executors.newFixedThreadPool(32)` 改为虚拟线程，于是写出了如下代码。
+    某微服务升级到 JDK 21 后，研发人员准备将原本用于调用下游支付网关的固定线程池 `Executors.newFixedThreadPool(32)` 改为虚拟线程，于是写出了如下代码：
 
     ```java
     ExecutorService pool = Executors.newFixedThreadPool(32, Thread.ofVirtual().factory());
     ```
 
-    1. 这段代码是否发挥了虚拟线程的设计意图？它试图解决的两个问题分别是什么？
-    2. 如果业务既希望每个入站请求都在独立虚拟线程中处理，又必须把发往支付网关的并发连接数严格限制在 `32` 以内，应如何重构？
-    3. 如果该服务中还有一个纯内存图像缩放任务（每次计算耗时 150 ms，无 I/O），是否应该一并迁到虚拟线程执行？为什么？
+    1. 这段代码是否符合虚拟线程的设计意图？原来的固定线程池承担了哪两项职责？
+    2. 如果业务既希望每个入站请求都在独立虚拟线程中处理，又必须把发往支付网关的并发连接数限制在 `32` 以内，应如何重构？
+    3. 如果该服务中还有一个纯内存图像缩放任务（每次计算耗时 150 ms，无 I/O），是否应该一并迁到虚拟线程执行？说明原因。
 
     ??? note "参考解答"
 
-        1. **没有发挥虚拟线程的设计意图，属于典型的“池化虚拟线程”反模式**。旧的 `newFixedThreadPool(32)` 同时承担了“复用昂贵平台线程”和“限制并发访问量为 32”两个职责。换成虚拟线程后，线程创建和销毁极廉价，不再需要靠固定线程池复用虚拟线程，强行池化反而可能带来 `ThreadLocal` 状态残留，并把本可廉价等待的队列控制逻辑混杂在线程池内部。
-        2. **正确重构方式**：使用 `Executors.newVirtualThreadPerTaskExecutor()` 为每个任务分配全新虚拟线程，再在调用支付网关的边界处使用 `new Semaphore(32)` 做并发度限流（进入前 `acquire()`，在 `finally` 中 `release()`）。当虚拟线程阻塞在 `semaphore.acquire()` 时，JVM 会自动将其从载体线程卸载，不消耗操作系统线程资源。
-        3. **不应迁移到虚拟线程**。纯内存图像缩放属于 CPU 密集型计算，执行过程中不触发阻塞卸载点，无法通过虚拟线程提升吞吐。反而会长时间占用 `ForkJoinPool` 载体线程，造成同一载体池中其他 I/O 虚拟线程饥饿。CPU 密集型任务应继续使用与物理核心数相当的平台线程池隔离执行。
+        1. 这段代码属于“池化虚拟线程”的反模式，背离了虚拟线程的设计初衷。原来的 `newFixedThreadPool(32)` 同时承担了“复用昂贵的平台线程”和“把下游并发访问量限制在 32”两项职责。换成虚拟线程后，线程创建和销毁成本已经很低，不再需要固定池复用；强行池化反而可能残留 `ThreadLocal` 状态，并把本可廉价并发等待的任务积压在池队列中。
+        2. 应改用 `Executors.newVirtualThreadPerTaskExecutor()` 为每个任务创建独立虚拟线程，并在调用支付网关的边界处配合 `new Semaphore(32)` 做并发限流（进入前调用 `acquire()`，在 `finally` 中调用 `release()`）。虚拟线程阻塞在 `semaphore.acquire()` 时会自动从载体线程卸载，不占操作系统线程资源。
+        3. 不应迁到虚拟线程。纯内存图像缩放是 CPU 密集型计算，执行期间没有阻塞卸载点，虚拟线程无法提高吞吐，反而会长时间占用 `ForkJoinPool` 载体线程，造成同一调度池中的其他 I/O 虚拟线程等待饥饿。这类任务应继续放在与 CPU 核心数匹配的平台线程池中隔离运行。
 
-??? question "习题 2　诊断与修复 JDK 21 下的 `synchronized` 固定问题"
+??? question "习题 2：诊断与修复 JDK 21 下的 `synchronized` 固定问题"
 
-    一台 8 核机器用 JDK 21 运行网关，CPU 利用率不足 15%，吞吐量约 80 次/秒。刷新令牌时调用下游平均需要 100 ms。有人看了这段代码，认为已经找到了原因。
+    一台 8 核机器运行基于 JDK 21 虚拟线程的网关服务，压测时发现 CPU 利用率不足 15%，吞吐量徘徊在每秒 80 次左右。刷新令牌的下游 HTTP 调用平均耗时 100 ms。排查时看到了如下代码：
 
     ```java
     class TokenClient {
@@ -525,17 +522,17 @@ fastest  : mirror-fast
     }
     ```
 
-    1. 能从这段代码算出吞吐上限恰好是每秒 80 次吗？还缺哪些信息？
-    2. 如何在本地和线上分别快速定位这类问题？
-    3. 给出基于 `ReentrantLock` 的修复方案，并说明为什么对于仅包含几行内存读写的短 `synchronized` 块通常无需强行改写。
+    1. 仅凭这段代码能断定吞吐上限恰好是每秒 80 次吗？还需要核实哪些运行期信息？
+    2. 在测试环境和生产环境分别应如何定位这类固定热点？
+    3. 给出基于 `ReentrantLock` 的改写方案，并说明为什么仅包含几行内存读写的短 `synchronized` 块通常不必急着替换。
 
     ??? note "参考解答"
 
-        1. 算不出来。相同实例上的同步方法会串行执行，而且令牌有效的 60 秒内通常不会再发请求。只有假设 8 个载体线程持续被相互独立、各耗时 100 ms 的调用占用，才有 `8 / 0.1 = 80` 这个粗略估计。还要查实例数量、缓存命中率、锁等待和下游调用次数。
-        2. 先检查有没有发生固定，再看调用栈。
-           - 测试/压测环境添加 JVM 参数 `-Djdk.tracePinnedThreads=short` 或 `full`，日志会直接输出触发 `reason:MONITOR` 的栈帧；
-           - 线上环境通过 JFR（`jcmd <pid> JFR.start ...`）抓取 `jdk.VirtualThreadPinned` 事件，筛选耗时超过阈值的调用栈，对线上性能影响极低。
-        3. 下面用 `ReentrantLock` 保护刷新过程。这样能减轻 JDK 21 在持有监视器时阻塞带来的固定问题。同一实例在同一时刻仍只刷新一次。
+        1. 不能直接断定。如果所有请求共享同一个 `TokenClient` 实例，同步方法会串行化，但令牌在 60 秒有效期内命中缓存时并不会每次都发 HTTP 请求。只有在“8 个载体线程持续被多个相互独立、每次耗时 100 ms 的固定调用全部占满”这一假设下，才会得到 `8 / 0.1 = 80` 次/秒的粗略估算。实际排查还需核实 `TokenClient` 实例数量（如是否按租户分实例）、缓存命中率、锁等待时长与真实下游请求频次。
+        2. 定位步骤分为测试复现与线上观测：
+           - 测试或压测环境添加 `-Djdk.tracePinnedThreads=short`（或 `full`），日志会打印触发 `reason:MONITOR` 的固定调用栈；
+           - 生产环境通过 JFR（如 `jcmd <pid> JFR.start settings=profile duration=60s filename=/tmp/diag.jfr`）采集 `jdk.VirtualThreadPinned` 事件，筛查持续时间较长的固定栈帧，对线上性能影响很小。
+        3. 可用 `ReentrantLock` 搭配 `volatile` 双重检查改写刷新逻辑，既避免 JDK 21 持监视器阻塞导致的载体固定，又保证单个实例同一时刻只刷新一次：
 
         ```java
         import java.util.concurrent.locks.ReentrantLock;
@@ -567,19 +564,19 @@ fastest  : mirror-fast
         }
         ```
 
-        只有几次内存读写的短同步块，不涉及长时间阻塞。可以先保留原来的锁，把精力放在真正占用载体线程的地方。
+        仅做几次内存读写的短 `synchronized` 块不会在锁内执行耗时阻塞，占用载体线程的时间处于纳秒到微秒级，通常可以先保持原样，优先改造跨 I/O 或锁内等待的代码路径。
 
-??? question "习题 3　结合 `ScopedValue` 与 `StructuredTaskScope` 透传链路追踪标识"
+??? question "习题 3：结合 `ScopedValue` 与 `StructuredTaskScope` 透传链路标识"
 
-    使用 JDK 21 预览特性（`--enable-preview`），编写一段程序。
+    使用 JDK 21 预览特性（`--enable-preview`）编写一个完整程序：
 
-    1. 定义一个 `ScopedValue<String> TRACE_ID`，在入口处绑定 `"req-7788"`；
-    2. 在 `aggregate()` 方法中使用 `StructuredTaskScope.ShutdownOnFailure` 并发 `fork` 两个模拟远程调用（`inventory` 耗时 30 ms，`pricing` 耗时 45 ms），在两个子任务内部直接读取 `TRACE_ID.get()` 并拼接返回；
-    3. 说明相较于 `InheritableThreadLocal` + `Executors.newFixedThreadPool`，这套组合在上下文传播与故障取消上的两点核心改进。
+    1. 定义 `ScopedValue<String> TRACE_ID`，在入口处绑定 `"req-7788"`；
+    2. 在 `aggregate()` 方法中使用 `StructuredTaskScope.ShutdownOnFailure` 并发 `fork` 两个模拟远程调用（`inventory` 耗时 30 ms，`pricing` 耗时 45 ms），在子任务内部读取 `TRACE_ID.get()` 并拼接返回；
+    3. 对比 `InheritableThreadLocal` 搭配 `Executors.newFixedThreadPool`，说明这套组合在上下文传播与故障取消上的优势。
 
     ??? note "参考解答"
 
-        1. 参考实现（编译 `javac --release 21 --enable-preview`，运行 `java --enable-preview`）：
+        1. 参考实现（使用 `javac --release 21 --enable-preview` 编译，`java --enable-preview` 运行）：
 
         ```java title="Exercise3ScopedAggregateDemo.java"
         import java.lang.ScopedValue;
@@ -612,15 +609,15 @@ fastest  : mirror-fast
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         inventory(trace=req-7788) + pricing(trace=req-7788)
         ```
 
-        2. **两点核心改进**：
-           - **零拷贝且防泄漏的上下文共享**：`InheritableThreadLocal` 在复用线程池中无法自动更新父线程新值（池中线程早已创建完毕，必须依赖手动封装或 TransmittableThreadLocal），且需要拷贝整个表；`ScopedValue` 搭配 `StructuredTaskScope` 在子虚拟线程启动时直接以 `O(1)` 引用共享不可变绑定，离开外层作用域自动解绑，不会产生状态污染。
-           - **确定性的失败取消与无孤儿线程**：传统 `ExecutorService` 中一个子任务抛出异常后另一个任务仍会在后台空跑；`ShutdownOnFailure` 在任一子任务失败时立即中断取消兄弟任务，并由 `try-with-resources` 的 `close()` 保证离开方法前所有子虚拟线程均已终止。
+        2. 相比 `InheritableThreadLocal` 加固定线程池的改进主要体现在两处：
+           - **零拷贝且自动解绑的上下文共享**：复用线程池中的线程早已创建，`InheritableThreadLocal` 无法自动感知父线程的新上下文（往往需要手工包装任务或引入第三方库），且每次新建线程都要拷贝整张表；`ScopedValue` 配合 `StructuredTaskScope` 在派生子虚拟线程时以 `O(1)` 共享只读绑定，离开外层作用域自动失效，不存在跨请求污染。
+           - **确定性的失败取消与生命周期约束**：在传统 `ExecutorService` 中，一个子任务失败后兄弟任务仍可能继续在后台运行；`ShutdownOnFailure` 会在首个子任务失败时立即中断其余子任务，并由 `try-with-resources` 的 `close()` 保证方法返回前所有子虚拟线程均已结束。
 
 ## 参考资料
 

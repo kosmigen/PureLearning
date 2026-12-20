@@ -1,12 +1,10 @@
 # 异常体系与资源管理
 
-读文件读到一半，程序抛出了 `IOException`。接着关闭文件又抛了一次异常。日志里先看到的是哪一个？
-
-把关闭操作直接写在 `finally` 里，后一个异常可能盖住读文件时的错误。把资源放进 `try (...)`，读文件的异常会保留下来，关闭时的异常可以从 `getSuppressed()` 取到。
+本文从 JVM 异常表与控制流机制出发，讨论 `Throwable` 分类与受检/非受检取舍、`finally` 返回值暂存、`try-with-resources` 编译期展开与抑制异常、异常链与友好 `NullPointerException`，以及 `assert` 断言的使用边界。全文示例以 JDK 21 LTS 运行验证，其中 `try-with-resources` 变量复用需 Java 9+，详细空指针诊断需 Java 14+。
 
 ## `Throwable` 层次结构与异常分类
 
-报错时先看异常类型。比如读文件可能遇到 `IOException`，编译器要求调用方捕获它，或者在方法上声明 `throws`。传了错误的数组下标会遇到 `ArrayIndexOutOfBoundsException`，编译时却没有这项要求。两者都能沿继承关系找到 `Throwable`。
+Java 中所有能被 `throw` 抛出、被 `catch` 捕获的对象都继承自 `java.lang.Throwable`。其下分为 `Error` 与 `Exception` 两大分支，而 `Exception` 内部又通过 `RuntimeException` 划分出非受检异常与受检异常：
 
 ```mermaid
 flowchart TD
@@ -38,48 +36,47 @@ flowchart TD
 
 | 分类 | 继承路径 | 编译器强制要求 | 典型成因 | 调用方应对策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| `Error` | `Throwable -> Error` | 非受检（不强制捕获或声明） | 堆内存耗尽、栈溢出、类定义缺失、断言失败 | 通常不可恢复，除顶层监控与释放关键外部锁外不应吞掉 |
-| 受检异常（Checked） | `Exception`（不含 `RuntimeException`） | 必须 `try-catch` 处理或在方法签名 `throws` 声明 | 文件缺失、网络超时、SQL 约束冲突、线程中断 | 调用方可明确预期并采取重试、降级或向用户提示 |
-| 非受检异常（Unchecked） | `Exception -> RuntimeException` | 不强制 `catch` 或 `throws` | 空指针、非法入参、越界访问、状态机非法流转 | 通过前置校验与修复代码消除，在系统边界统一兜底 |
+| `Error` | `Throwable -> Error` | 非受检（不强制捕获或声明） | 堆内存耗尽、栈溢出、类定义缺失、断言失败 | 通常不可恢复，除顶层监控或释放关键外部锁外不应吞掉 |
+| 受检异常（Checked） | `Exception`（不含 `RuntimeException`） | 必须 `try-catch` 处理或在方法签名 `throws` 声明 | 文件缺失、网络超时、SQL 约束冲突、线程中断 | 调用方可预期并采取重试、降级、切换路径或提示用户 |
+| 非受检异常（Unchecked） | `Exception -> RuntimeException` | 不强制 `catch` 或 `throws` | 空指针、非法入参、越界访问、状态机非法流转 | 通过前置校验与修复缺陷消除，在系统边界统一兜底 |
 
-### Checked 与 Unchecked 的工程设计取舍
+### 受检与非受检异常的工程取舍
 
-受检异常的设计初衷是通过类型系统强制调用方正视外部环境失败，避免忽略错误码。但在大规模分层系统中，过度使用受检异常也带来明显成本。
+受检异常的设计初衷是借助类型系统提醒调用方正视外部环境失败，避免忽略返回值错误码。但在多层应用架构中，滥用受检异常也会带来明显负担：
 
-- **抽象泄漏**：底层若把 `SQLException` 或 `IOException` 一路 `throws` 向上透传，上层接口签名会绑定具体的存储或传输实现，且在 `Stream`、Lambda（标准函数式接口 `Function`、`Consumer` 均不声明受检异常）中无法直接调用；
-- **被迫吞异常**：当调用方根本无力恢复某个受检异常时，容易写出空的 `catch` 块或仅打印堆栈后继续执行，反而掩盖故障。
+- **抽象泄漏与接口耦合**：底层如果把 `SQLException` 或 `IOException` 沿调用链一路 `throws` 向上透传，上层接口签名会被绑死在具体的存储或传输实现上；此外，标准库函数式接口（如 `Function`、`Consumer`、`Supplier`）均不声明受检异常，导致受检异常方法难以直接放进 `Stream` 管道与 Lambda 表达式中。
+- **被迫吞掉异常**：当调用方本身无力恢复某类底层受检异常时，容易退化为写空的 `catch` 块或仅打印堆栈后继续运行，反而掩盖了故障现场。
 
-调用方能调整参数、换一个文件或改走其他路径时，受检异常可以提醒它处理失败。遇到传参违反约定的情况，则常用 `IllegalArgumentException`。封装底层错误时保留原始异常，排查时才能看见失败位置。
+划分两者的实用准则是判断**直接调用方能否采取有意义的恢复动作**：调用方可以换一个文件路径、重试请求或向用户提示修复时，使用受检异常明确契约；参数违反前置约定或对象处于非法状态时，直接抛出 `IllegalArgumentException`、`IllegalStateException` 等标准非受检异常；跨架构层封装底层受检异常时，则将其转换为领域非受检异常并保留原始 `cause`。
 
 ## 异常捕获、控制流与 `finally` 语义
 
-### 多 `catch`、Multi-catch 与底层异常表
+### 多 `catch`、Multi-catch 与字节码异常表
 
-捕获多种异常时遵循两条编译期规则。
+编写多个 `catch` 分支时，编译器自上而下依次按类型匹配，因此**子类异常必须排在父类异常之前**；如果把 `IOException` 写在 `FileNotFoundException` 前面，后者不可达并直接编译报错。
 
-1. **子类在前、父类在后**：多个 `catch` 块按源码顺序自上而下匹配，如果父类异常写在子类前面，子类分支将不可达并直接编译报错。
-2. **Multi-catch 语法（JDK 7+）**：对处理逻辑完全相同的多种无关异常，可合并写作 `catch (IOException | SQLException e)`。联合列表中的异常类型之间不能存在父子继承关系，且异常变量 `e` 隐式为 `final`，不允许在 `catch` 块中对其重新赋值。
+从 JDK 7 起，处理逻辑完全相同的多种无关异常可以合并写作 Multi-catch，例如 `catch (IOException | SQLException e)`。联合列表中的异常类型不能存在父子继承关系，且捕获变量 `e` 隐式为 `final`，不允许在 `catch` 块内重新赋值。
 
-在字节码层面，JVM 并不在每条正常指令后插入条件跳转，而是在方法的 `Code` 属性中维护一张**异常表（Exception Table）**，每条表项记录监控区间 `[start_pc, end_pc)`、跳转目标 `handler_pc` 以及匹配的 `catch_type`。当代码正常执行无异常抛出时，异常处理几乎不产生运行期开销。一旦执行 `athrow` 抛出异常，JVM 不仅需要沿调用栈回溯查找匹配的表项，还要在构造 `Throwable` 时调用本地方法 `fillInStackTrace()` 抓取完整调用栈帧——这才是异常的真正性能成本。因此，**不要用抛出异常来替代正常的 `if` 分支控制流**。
+在字节码层面，JVM 并不在每条正常指令后插入异常检查跳转，而是在方法的 `Code` 属性中附带一张**异常表（Exception Table）**，每条表项记录受监控的字节码区间 `[start_pc, end_pc)`、处理入口 `handler_pc` 以及匹配的 `catch_type`。正常执行未抛出异常时，`try` 块几乎不带来额外运行期开销；真正的性能成本发生在抛出异常那一刻——构造 `Throwable` 时会调用本地方法 `fillInStackTrace()` 抓取完整调用栈帧，随后 `athrow` 再逐层回溯查找匹配的处理表项。因此，**不要用异常抛出替代正常的 `if` 分支控制流**。
 
-### `finally` 执行规则与返回值陷阱
+### `finally` 执行时机与返回值槽位
 
-无论 `try` / `catch` 块是正常执行完毕、遇到 `return` 语句，还是抛出了未捕获异常，`finally` 块都会在控制权离开当前方法之前执行（仅当 JVM 进程终止如 `System.exit(0)`、宿主机断电或线程在 `finally` 之前死循环时才不会运行）。
+无论 `try` 或 `catch` 块是正常结束、执行了 `return`，还是抛出了未捕获异常，`finally` 块都会在控制权离开当前方法前运行（仅在 JVM 进程直接退出如 `System.exit(0)`、宿主机断电，或线程在进入 `finally` 前死循环/永久阻塞时才不会执行）。
 
-当 `try` 或 `catch` 中存在 `return expr` 时，字节码执行遵循**返回值临时槽位规则**。
+当 `try` 或 `catch` 块中包含 `return expr;` 时，字节码遵循**返回值临时槽位规则**：
 
-1. 先求值 `expr`，并将结果拷贝到当前栈帧局部变量表的一个隐藏临时槽位；
-2. 执行 `finally` 块中的全部代码；
+1. 先求值 `expr`，并将结果保存到当前栈帧局部变量表的一个隐藏临时槽位；
+2. 执行 `finally` 块内的全部语句；
 3. 将临时槽位中保存的值返回给调用方。
 
-这一机制导致四种截然不同的运行结果：在 `finally` 中修改基本类型局部变量不会改变已暂存的返回值。但如果返回的是可变对象引用，在 `finally` 中修改堆内对象状态则对调用方可见。更危险的是，如果在 `finally` 中再写一条 `return` 或 `throw`，它会直接覆盖 `try` / `catch` 的返回值，甚至**静默吞掉 `try` 中抛出的异常**。
+根据返回类型与 `finally` 内部写法的不同，会出现四种典型表现：在 `finally` 中修改基本类型局部变量不会改变已暂存的返回值；但如果暂存的是可变对象引用，在 `finally` 中修改该堆对象的内部内容会对调用方可见；如果在 `finally` 中再写一条 `return`，它会直接覆盖 `try` / `catch` 的返回值，甚至**静默吞掉 `try` 中抛出的异常**。
 
 ```java title="FinallyReturnDemo.java"
 public class FinallyReturnDemo {
     static int modifyPrimitiveInFinally() {
         int x = 1;
         try {
-            return x; // 返回值 1 先暂存到局部临时槽位
+            return x; // 返回值 1 先暂存到隐藏局部槽位
         } finally {
             x = 99;   // 修改原局部变量，不影响已暂存的返回值
         }
@@ -88,9 +85,9 @@ public class FinallyReturnDemo {
     static StringBuilder modifyMutableInFinally() {
         StringBuilder sb = new StringBuilder("try");
         try {
-            return sb; // 暂存的是引用地址
+            return sb; // 暂存的是堆对象引用地址
         } finally {
-            sb.append("+finally"); // 修改同一堆对象的内容，调用方可见
+            sb.append("+finally"); // 修改同一堆对象内容，调用方可见
         }
     }
 
@@ -121,7 +118,7 @@ public class FinallyReturnDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 primitive : 1
@@ -130,28 +127,53 @@ override  : 2
 swallow   : swallowed
 ```
 
-把上例的 `return` 从 `finally` 中移出来，原来的返回值或异常就能正常传给调用方。`finally` 里只留下清理动作。
+`finally` 块只应承担清理工作，避免在其中编写 `return`、`break`、`continue` 或无意识的异常抛出，以免干扰原有的返回值与异常传播路径。
 
-## `try-with-resources` 与抑制异常（Suppressed Exceptions）
+## `try-with-resources` 与抑制异常
 
-在 JDK 7 之前，使用 `try-finally` 手动关闭文件流或数据库连接存在两个缺陷：管理多个资源时嵌套判断冗长，且一旦 `try` 主体抛出主异常 `E1`、`finally` 中调用 `close()` 又抛出异常 `E2`，`E2` 会直接覆盖 `E1`，导致排查故障时丢失真正的根因异常。
+JDK 7 之前手动用 `try-finally` 关闭流或连接存在两处顽疾：多资源嵌套判空冗长，且一旦 `try` 主体抛出主异常 `E1`、`finally` 中调用 `close()` 又抛出 `E2`，后抛出的 `E2` 会直接顶掉 `E1`，导致排查故障时丢失真正的失败原因。
 
 ### `AutoCloseable` 与 `Closeable`
 
-`try-with-resources` 要求声明在 `try (...)` 头部的资源实现 `java.lang.AutoCloseable` 接口。
+放入 `try (...)` 头部的资源必须实现 `java.lang.AutoCloseable` 接口：
 
 | 接口 | 引入版本 | `close()` 签名 | 幂等性约定 |
 | :--- | :--- | :--- | :--- |
 | `java.lang.AutoCloseable` | JDK 7 | `void close() throws Exception` | 建议实现为幂等，但规范不强制 |
 | `java.io.Closeable` | JDK 5（JDK 7 改为继承 `AutoCloseable`） | `void close() throws IOException` | 规范明确要求多次调用 `close()` 必须幂等无副作用 |
 
-### 逆序关闭、JDK 9 简化语法与抑制异常
+### 反编译展开、逆序关闭与抑制异常
 
-资源按声明顺序打开，退出 `try` 时反过来关闭。可以从三个地方看出这种写法如何处理异常。
+`try-with-resources` 是由 `javac` 在编译期展开的语法糖，其运行时行为围绕三项设计展开：
 
-1. **按声明逆序关闭（LIFO）**：若头部依次声明 `r1`、`r2`，离开 `try` 块前会先调用 `r2.close()`，再调用 `r1.close()`，确保依赖底层流的包装流（如 `BufferedWriter` 包装 `FileWriter`）先刷盘再关闭底层句柄；
-2. **JDK 9 `effectively final` 变量直接复用**：如果资源已在 `try` 之前由外部创建且变量为 `final` 或 `effectively final`，JDK 9+ 允许直接写 `try (r1; Resource r2 = ...)`，不必再声明冗余临时变量；
-3. **抑制异常保留根因**：如果 `try` 主体抛出异常 `E1`，随后自动关闭资源时 `close()` 又抛出异常 `E2`，编译器生成的字节码不会用 `E2` 顶掉 `E1`，而是调用 `E1.addSuppressed(E2)` 将 `E2` 挂载到 `E1` 上，最终抛出的仍是主异常 `E1`。调用方可通过 `e.getSuppressed()` 获取全部关闭期异常，`printStackTrace()` 也会以 `Suppressed:` 缩进段落完整打印。
+1. **按声明逆序关闭（LIFO）**：在 `try (...)` 中按顺序声明 `r1`、`r2` 时，退出 `try` 块前会先调用 `r2.close()`，再调用 `r1.close()`，保证外层包装流（如 `BufferedWriter`）先刷出缓冲区，再关闭底层文件句柄（如 `FileWriter`）。
+2. **JDK 9 `effectively final` 变量直接复用**：如果资源对象已在 `try` 之前由外部创建，且引用变量为 `final` 或 `effectively final`（参见 [接口、枚举与密封类](05-interfaces-and-sealed.md)），JDK 9+ 允许直接写 `try (r1; Resource r2 = ...)`，不必再声明冗余的局部别名。
+3. **抑制异常（Suppressed Exceptions）保留根因**：以单资源 `try (Resource r = open()) { r.work(); }` 为例，编译器展开后的等价控制流大致如下（JDK 9+ 字节码会进一步把关闭逻辑收拢以减少重复指令，语义完全一致）：
+
+```java
+Resource r = open();
+Throwable primary = null;
+try {
+    r.work();
+} catch (Throwable t) {
+    primary = t;
+    throw t;
+} finally {
+    if (r != null) {
+        if (primary != null) {
+            try {
+                r.close();
+            } catch (Throwable closeEx) {
+                primary.addSuppressed(closeEx); // 关闭期异常挂载到主异常，不覆盖根因
+            }
+        } else {
+            r.close();
+        }
+    }
+}
+```
+
+当 `try` 主体抛出主异常 `E1`、关闭资源又抛出 `E2` 时，最终向外抛出的依然是主异常 `E1`，而 `E2` 会通过 `E1.addSuppressed(E2)` 挂载其上。调用方可通过 `e.getSuppressed()` 取出所有关闭期异常，标准堆栈打印也会以 `Suppressed:` 缩进段完整展示。
 
 ```java title="TryWithResourcesDemo.java"
 public class TryWithResourcesDemo {
@@ -202,7 +224,7 @@ public class TryWithResourcesDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 -- LIFO close & JDK 9 effectively final --
@@ -224,19 +246,21 @@ suppressed : close failed on R3
 
 ### 异常链与自定义异常设计
 
-当低层技术异常（如 `IOException`、`SQLException`）需要转换为高层业务或领域异常时，必须通过构造器把原始异常作为 `cause` 传入 `super(message, cause)`，建立完整的异常链（Exception Chaining），避免丢失原始失败原因与堆栈现场。
+把底层技术异常（如 `IOException`、`SQLException`）转换为上层业务或领域异常时，应当通过 `super(message, cause)` 将原始异常挂到 `cause` 链上，保留完整堆栈现场，避免只拼接 `e.getMessage()` 导致原始异常类型与行号丢失。
 
-设计自定义异常类的实用准则。
+> 排查生产日志堆栈时，建议沿两个维度依次定位：先顺着底部的 `Caused by:` 链追溯触发本次调用失败的原始根因，再检查堆栈中附带的 `Suppressed:` 段落，确认资源释放或连接关闭阶段是否发生了次生错误。两者记录的是不同阶段的故障，不能互相替代。
 
-- 优先复写 JDK 标准语义异常（`IllegalArgumentException`、`IllegalStateException`、`UnsupportedOperationException`、`NoSuchElementException`），仅当调用方需要按类型区分处理或携带结构化上下文（如 `errorCode`、`orderId`）时再定义自定义异常；
-- 为自定义异常提供标准构造器重载，至少包含 `(String message)` 与 `(String message, Throwable cause)`；
-- 遵守**日志与抛出二选一**原则：在中间层捕获异常后，要么记录日志并就地恢复，要么包装后重新抛出交给上层统一记录，避免每一层既打日志又重抛导致一次故障生成多份重复告警。
+设计自定义异常类时，工程上通常采用以下做法：
+
+- **优先复用标准语义异常**：无特殊类型区分需求时，优先使用 `IllegalArgumentException`、`IllegalStateException`、`UnsupportedOperationException`、`NoSuchElementException`；仅当调用方需要按具体类型捕获分支，或异常需携带结构化字段（如 `errorCode`、`orderId`）时再定义新异常类。
+- **提供标准构造器重载**：至少提供 `(String message)` 与 `(String message, Throwable cause)` 两种构造器，便于跨层包装传递根因。
+- **日志与重抛二选一**：中间层捕获异常后，要么记录日志并就地恢复，要么包装后重新抛出交由上层边界统一记录；避免在每一层既打印完整堆栈又向上重抛，导致单次故障产生多条重复告警。
 
 ### JDK 14+ 友好 `NullPointerException`（JEP 358）
 
-在早期 JDK 中，面对 `order.customer().email().length()` 这类链式调用抛出的 `NullPointerException`，日志里只有行号而没有空引用名称，排查十分耗时。
+早期 JDK 在 `order.customer().email().length()` 这类链式表达式抛出 `NullPointerException` 时，堆栈只提供行号而不指明哪一段求值为 `null`，排查时往往不得不拆分语句或借助调试器复现。
 
-自 JDK 14 通过 JEP 358 引入、JDK 15 起默认开启（JDK 21 默认生效，对应参数 `-XX:+ShowCodeDetailsInExceptionMessages`），JVM 会在抛出由指令直接触发的 `NullPointerException` 时反推字节码，精确指出究竟是哪个表达式或方法返回值为 `null`。
+自 JDK 14 通过 JEP 358 引入、JDK 15 起默认启用（对应 JVM 参数 `-XX:+ShowCodeDetailsInExceptionMessages`，JDK 21 默认开启），JVM 在指令直接触发 `NullPointerException` 时会反推当前字节码位置，在异常消息中准确标出为空的变量、字段或方法调用。
 
 ```java title="ExceptionChainDemo.java"
 import java.io.IOException;
@@ -291,7 +315,7 @@ public class ExceptionChainDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 code    : ERR_SYNC_IO
@@ -303,25 +327,25 @@ helpful NPE: Cannot invoke "String.length()" because the return value of "Except
 
 ## `assert` 断言机制
 
-Java 内置了语言级关键字 `assert`，提供两种语法形式。
+Java 在语言层提供 `assert` 关键字，用于验证开发与测试阶段的内部不变量，包含两种语法形式：
 
 - `assert condition;`
 - `assert condition : detailExpression;`
 
-当断言启用且 `condition` 为 `false` 时，JVM 构造并抛出 `java.lang.AssertionError`（继承自 `Error`，不应被常规业务 `catch` 捕获吞掉），并将 `detailExpression` 求值结果作为错误消息。
+当断言处于启用状态且 `condition` 求值为 `false` 时，JVM 抛出 `java.lang.AssertionError`（直接继承 `Error`，不应用于常规 `catch` 恢复），并把 `detailExpression` 的结果作为异常消息。
 
 ### JVM 开关与使用边界
 
-JVM 在默认启动状态下**完全禁用断言**，此时 `assert` 条件和冒号后的详情表达式都**不会求值**，运行期开销极低。调试或测试阶段可通过命令行开关按全局、包或类粒度启用。
+JVM 默认**完全关闭断言**。在关闭状态下，`assert` 后的条件表达式与详情表达式都不会求值，运行期几乎不产生额外开销。开发或测试阶段可通过命令行开关按全局、包或单类粒度控制：
 
-- `java -ea App`（等价 `-enableassertions`）：对所有非系统类开启断言；
-- `java -da App`（等价 `-disableassertions`）：关闭断言；
-- `java -ea:com.example... -da:com.example.FastPath App`：对指定包递归开启，同时排除特定热点类。
+- `java -ea App`（等价 `-enableassertions`）：对所有非系统类启用断言；
+- `java -da App`（等价 `-disableassertions`）：禁用断言；
+- `java -ea:com.example... -da:com.example.FastPath App`：对指定包及其子包启用断言，同时排除热点类。
 
-正因为断言随时可能处于关闭状态，使用 `assert` 必须守住两条边界。
+由于生产环境通常不开启 `-ea`，`assert` 不能承担对外契约校验或业务副作用：
 
-1. **不用于公开方法的入参校验**：`public` 方法的前置参数检查属于接口契约，应始终使用 `Objects.requireNonNull` 或显式 `if (...) throw new IllegalArgumentException(...)`；`assert` 只适合校验 `private` 辅助方法的前置条件、循环/状态机内部不变量以及理论上不可达的分支。
-2. **断言表达式不能带有业务副作用**：关闭断言时整个表达式会被跳过，若把 `list.remove(x)` 或状态变更写进 `assert`，程序在开启与关闭 `-ea` 下的行为就会完全不一致。
+- **不用于公开方法的入参校验**：文件路径是否为空、调用方参数是否越界属于对外契约，必须在未开启 `-ea` 时也始终生效，应当使用 `Objects.requireNonNull` 或显式抛出 `IllegalArgumentException`。`assert` 只适合检验 `private` 辅助方法的前置假设、循环或状态机内部不变量以及理论上不可达的分支。
+- **断言表达式不能带有业务副作用**：关闭断言时整个表达式会被跳过；若把 `queue.remove(...)` 等状态变更逻辑写进 `assert`，程序在开启与关闭 `-ea` 下的运行结果会出现分歧。
 
 ```java title="AssertionDemo.java"
 import java.util.ArrayList;
@@ -337,7 +361,7 @@ public class AssertionDemo {
 
     public static void main(String[] args) {
         List<String> queue = new ArrayList<>(List.of("temp", "keep"));
-        // 反例：把带副作用的集合删除放进 assert，关闭断言时根本不会执行
+        // 反例：把带副作用的集合删除放进 assert，关闭断言时不会执行
         assert queue.remove("temp") : "temp item missing";
         System.out.println("queue after assert: " + queue);
 
@@ -350,31 +374,25 @@ public class AssertionDemo {
 }
 ```
 
-默认模式运行（`java AssertionDemo`，未开启断言）输出。
+输出（默认模式 `java AssertionDemo`，未开启断言）：
 
 ```text
 queue after assert: [temp, keep]
 price: -200
 ```
 
-开启断言运行（`java -ea AssertionDemo`）输出。
+输出（开启断言 `java -ea AssertionDemo`）：
 
 ```text
 queue after assert: [keep]
 AssertionError: invalid invariant: cents=1000, rate=120
 ```
 
-## 注意事项
-
-排查异常时顺着 `Caused by` 看调用失败的原因，再看 `Suppressed` 里有没有清理资源时的错误。两个位置保存的信息不同。
-
-`assert` 默认关闭。文件路径是否为空、调用者有没有传入合法参数，这些检查应该在没有 `-ea` 的情况下也能执行。
-
 ## 习题
 
-??? question "习题 1　`try-catch-finally` 控制流与返回值暂存分析"
+??? question "习题 1：`try-catch-finally` 控制流与返回值暂存分析"
 
-    阅读下方代码，写出控制台的四行输出，并解释 `finally` 中 `result = 30` 为何没有改变最终返回值。
+    阅读下方代码，写出控制台的四行输出，并解释 `finally` 中的 `result = 30` 为何没有改变最终返回值。
 
     ```java title="Ex1FinallyFlow.java"
     public class Ex1FinallyFlow {
@@ -403,7 +421,7 @@ AssertionError: invalid invariant: cents=1000, rate=120
 
     ??? note "参考解答"
 
-        **输出**
+        输出：
 
         ```text
         finally sees result=30
@@ -412,14 +430,14 @@ AssertionError: invalid invariant: cents=1000, rate=120
         fail -> 20
         ```
 
-        执行过程。
+        两次调用的执行过程如下：
 
-        1. `compute(false)` 在 `try` 中执行 `return result` 时，JVM 先把 `10` 复制到隐藏的返回值临时槽位，再进入 `finally` 把局部变量 `result` 改为 `30` 并打印，随后返回临时槽位中的 `10`；
-        2. `compute(true)` 在 `try` 中抛出 `IllegalArgumentException` 并进入 `catch`，将 `result` 设为 `20` 后执行 `return result`，JVM 先暂存 `20`，再执行 `finally` 打印 `30`，最终返回 `20`。
+        1. `compute(false)` 在 `try` 中执行 `return result` 时，JVM 先将 `10` 复制到隐藏的返回值临时槽位，再进入 `finally` 把局部变量 `result` 改为 `30` 并打印，最后返回暂存的 `10`；
+        2. `compute(true)` 在 `try` 中抛出 `IllegalArgumentException` 并进入 `catch`，将 `result` 赋值为 `20` 后执行 `return result`，JVM 同样先暂存 `20`，再执行 `finally` 打印 `30`，最终返回 `20`。
 
-??? question "习题 2　`try-with-resources` 部分资源初始化失败时的关闭与抑制异常"
+??? question "习题 2：`try-with-resources` 部分资源初始化失败时的关闭与抑制异常"
 
-    下方代码在 `try (...)` 中声明了 `r1` 和 `r2`，其中 `r1` 成功创建但在 `close()` 时抛异常，`r2` 在构造器中直接抛异常。请预测完整输出并说明 `r1` 是否会被关闭、哪一个异常是主异常。
+    下方代码在 `try (...)` 中声明了 `r1` 与 `r2`，其中 `r1` 构造成功但在 `close()` 时抛异常，`r2` 在构造器中直接抛异常。请预测完整输出，并说明 `r1` 是否会被关闭、哪一个异常成为主异常。
 
     ```java title="Ex2ResourceOrder.java"
     public class Ex2ResourceOrder {
@@ -461,7 +479,7 @@ AssertionError: invalid invariant: cents=1000, rate=120
 
     ??? note "参考解答"
 
-        **输出**
+        输出：
 
         ```text
         init  R1
@@ -471,19 +489,19 @@ AssertionError: invalid invariant: cents=1000, rate=120
         suppressed : close failed: R1
         ```
 
-        关键机制。
+        展开后的关闭与异常归集行为如下：
 
-        1. `r1` 已成功构造，随后构造 `r2` 抛出 `IllegalStateException("open failed: R2")`，因此 `try` 主体不会执行，未构造成功的 `r2` 也不会调用 `close()`；
-        2. 编译器生成的 `try-with-resources` 逻辑确保**所有已经成功初始化的资源都会按逆序关闭**，所以 `r1.close()` 依然被调用；
-        3. `r1.close()` 抛出的 `RuntimeException("close failed: R1")` 不会覆盖 `r2` 构造期的根因异常，而是通过 `addSuppressed` 挂载到主异常上，最终在 `catch` 块中同时保留两条异常信息。
+        1. `r1` 构造完成后，构造 `r2` 抛出 `IllegalStateException("open failed: R2")`，因此 `try` 主体不会运行，未构造成功的 `r2` 也不会触发 `close()`；
+        2. 编译器生成的 `try-with-resources` 控制流保证**所有已成功初始化的资源都会按逆序关闭**，因此 `r1.close()` 仍然被调用；
+        3. `r1.close()` 抛出的 `RuntimeException("close failed: R1")` 不会覆盖 `r2` 构造期的根因异常，而是通过 `addSuppressed` 挂载到主异常上，最终在 `catch` 块中两条错误信息均得以保留。
 
-??? question "习题 3　结合 `try-with-resources` 与异常链实现带行号定位的数据解析"
+??? question "习题 3：结合 `try-with-resources` 与异常链实现带行号定位的数据解析"
 
-    编写一个金额列表解析方法 `List<Integer> parseAmounts(String csv)`。
+    编写一个金额列表解析方法 `List<Integer> parseAmounts(String csv)`：
 
     1. 自定义非受检异常 `DataImportException`，携带 `lineNumber`、`rawLine`、描述消息和原始 `cause`；
     2. 使用 `try-with-resources` 包装 `BufferedReader` 与 `StringReader` 按行读取文本并解析整数；
-    3. 当某行解析失败触发 `NumberFormatException` 时，转换为 `DataImportException` 并保留原始 `cause` 与当前行号（从 1 开始）。捕获 `IOException` 时同样转换保留根因；
+    3. 某行解析失败触发 `NumberFormatException` 时，转换为 `DataImportException` 并保留原始 `cause` 与当前行号（从 1 开始）；捕获 `IOException` 时同样转换并保留根因；
     4. 用 `"100\n250\nnot-a-number\n400"` 验证捕获结果与 `getCause()` 输出。
 
     ??? note "参考解答"
@@ -543,7 +561,7 @@ AssertionError: invalid invariant: cents=1000, rate=120
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         error  : Invalid integer at line 3

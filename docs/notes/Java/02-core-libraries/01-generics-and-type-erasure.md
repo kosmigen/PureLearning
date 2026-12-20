@@ -1,22 +1,16 @@
 # 泛型与类型擦除
 
-把 `Integer` 赋给 `Number` 没问题。把 `List<Integer>` 赋给 `List<Number>`，编译器却不允许。
-
-假如这行赋值能通过，接下来就能往 `List<Number>` 里加一个 `Double`。原来那份整数列表里凭空多了一个小数，再取出来当作 `Integer` 用就会出错。
-
-## 为什么需要泛型
-
-老代码里的 `List` 可能同时装着整数和字符串。读出元素时要逐个强转，放错一个值，往往到取用时才发现。改成 `List<String>` 后，编译器能在写入处找到问题。
-
-比如 `List<String> names` 中的 `names.get(0)`，在源码里就可以直接当字符串使用。
+Java 泛型将集合与通用组件的类型检查前移至编译阶段，同时为兼容既有字节码而在运行期实施类型擦除。本文围绕泛型声明与多界限定、类型擦除与桥接方法、数组协变与泛型不变、通配符与 PECS 原则、通配符捕获，以及堆污染与擦除带来的语言限制展开。示例基于 JDK 21 LTS（语法与核心语义同样适用于 JDK 17+，个别示例调用了 JDK 21 新增的 `getFirst`）。
 
 ## 泛型类、接口与方法
 
-类、接口和方法都能声明自己的类型参数，`record` 也可以带类型参数。
+在泛型引入之前，集合以 `Object` 存储元素，写入错误类型时编译不会报错，直到取出元素并手工强转时才抛出 `ClassCastException`。改用参数化类型（如 `List<String>`）后，类型约束直接前移到写入点，`names.get(0)` 返回的表达式也会由编译器直接视为 `String`，不再需要调用方手写强转。
 
-### 类型参数命名与声明语法
+类、接口、方法与 `record` 都可以声明自己的类型参数。
 
-标准库里的类型参数常用单个大写字母。
+### 类型参数命名与声明方式
+
+标准库中的类型参数习惯使用单个大写字母表达语义：
 
 | 类型参数 | 常见语义 | 典型标准库示例 |
 | :--- | :--- | :--- |
@@ -26,9 +20,13 @@
 | `R` | 返回值类型（Return / Result） | `Function<T, R>` |
 | `S` / `U` | 第二、第三类型参数 | `BiFunction<T, U, R>` |
 
-- **菱形运算符 `<>`**：自 JDK 7 起，构造器右侧可根据左侧声明或上下文自动推断类型参数（如 `new ArrayList<>()`）。自 JDK 9 起，匿名内部类也支持菱形运算符。配合 JDK 10+ 的 `var` 时，右侧必须写出具体类型参数（`var list = new ArrayList<String>()`），否则 `new ArrayList<>()` 会被推断为 `ArrayList<Object>`。
-- **泛型方法**：方法级类型参数写在修饰符之后、返回值之前，例如 `public static <T> T firstOrNull(List<T> items)`。类的静态方法不能引用类级别的类型参数 `T`，必须自行声明方法级类型参数。
-- **多界限定（Multiple Bounds）**：通过 `extends` 同时约束一个类和多个接口，语法为 `<T extends BaseClass & InterfaceA & InterfaceB>`。最多只能包含一个类，且该类必须放在边界列表的第一位，后面紧跟接口。
+声明与实例化泛型时，以下语法规则最常涉及：
+
+- **菱形运算符 `<>`**：自 JDK 7 起，构造器右侧可根据左侧声明或调用上下文推断类型参数（如 `new ArrayList<>()`）；自 JDK 9 起，匿名内部类同样支持 `<>`。配合 JDK 10+ 的局部变量类型推断 `var` 时，右侧必须写出具体类型参数（如 `var list = new ArrayList<String>()`），省略类型参数会让 `new ArrayList<>()` 被推断为 `ArrayList<Object>`。
+- **泛型方法**：方法级类型参数位于修饰符之后、返回值类型之前，例如 `public static <T> T firstOrNull(List<T> items)`。静态方法不归属任何实例，无法引用类声明上的类型参数 `T`，必须自行声明方法级类型参数。
+- **多界限定（Multiple Bounds）**：通过 `extends` 同时约束一个基类和若干接口，语法为 `<T extends BaseClass & InterfaceA & InterfaceB>`。边界列表中最多只能出现一个类，且该类必须排在第一位，后面依次列出接口。
+
+下面的示例组合了泛型接口、泛型 `record` 与多界限定泛型方法：
 
 ```java title="GenericDeclarationsDemo.java"
 import java.util.List;
@@ -60,7 +58,7 @@ public class GenericDeclarationsDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 pair   : Pair[key=timeoutMs, value=4]
@@ -68,19 +66,19 @@ maxInt : 95
 maxDbl : 0.91
 ```
 
-## 从字节码看类型擦除和桥接方法
+## 类型擦除、桥接方法与 `Signature` 属性
 
-Java 泛型采用**编译期类型擦除（Type Erasure）**策略，而不是像 C++ 模板那样为每个类型实参展开独立代码，也不同于 C# 在运行时保留具体化（Reified）泛型类型。选择擦除是为了在 JDK 5 引入泛型时，让已编译的旧字节码与新版集合库保持二进制兼容。
+Java 泛型采用编译期**类型擦除（Type Erasure）**策略，既不像 C++ 模板那样为每组类型实参展开独立机器码，也不同于 C# 在运行期保留具体化（Reified）泛型类型。选择擦除是 JDK 5 引入泛型时为了保持二进制兼容，使旧版本编译出的字节码无需重编就能与新版泛型集合库协同运行。
 
-### 擦除规则
+### 编译期擦除规则
 
-前端编译器 `javac` 在完成类型检查后，按以下规则将类型参数替换为原始类型（Raw Type）。
+前端编译器 `javac` 在完成静态类型检查后，按以下规则将类型参数替换为原始类型（Raw Type）：
 
 1. **无界类型参数 `<T>` 与无界通配符 `<?>`**：替换为 `java.lang.Object`。
-2. **有界类型参数 `<T extends Bound>`**：替换为第一个边界类型。例如 `<T extends Number & Comparable<T>>` 会擦除为 `Number`，并在调用 `Comparable.compareTo` 的位置由编译器补充 `checkcast` 指令。
-3. **调用点自动转型**：泛型返回或字段读取处由编译器自动插入 `checkcast` 指令，调用方源码无需手写强转。
+2. **有界类型参数 `<T extends Bound>`**：替换为边界列表中的第一个类型。例如 `<T extends Number & Comparable<T>>` 擦除为 `Number`，在调用 `Comparable.compareTo` 的字节码位置由编译器补充 `checkcast` 指令。
+3. **调用点自动插入转型**：读取泛型字段或调用返回 `T` 的方法时，编译器在调用点插入 `checkcast` 指令，省去源码中的显式强转。
 
-这意味着在运行期，JVM 看到的 `List<String>` 与 `List<Integer>` 是完全相同的 `java.util.List` 类对象。
+因此在运行期，JVM 看到的 `List<String>` 与 `List<Integer>` 对应同一个 `java.util.List` 类对象：
 
 ```java
 List<String> strings = new ArrayList<>();
@@ -88,13 +86,11 @@ List<Integer> ints = new ArrayList<>();
 System.out.println(strings.getClass() == ints.getClass()); // true
 ```
 
-### 桥接方法（Bridge Method）
+### 桥接方法与多态分派
 
-擦除机制会带来一个多态覆写难题：假设父类 `Box<T>` 声明了 `void set(T value)`，擦除后签名为 `void set(Object)`。
+类型擦除会引发多态覆写的签名冲突：假设父类 `Box<T>` 定义了 `void set(T value)`，擦除后的字节码方法描述符为 `void set(Object)`；子类 `StringBox extends Box<String>` 覆写了 `void set(String value)`，其描述符为 `(Ljava/lang/String;)V`。在字节码层面，`(Ljava/lang/String;)V` 与 `(Ljava/lang/Object;)V` 属于重载而非覆写，直接分派会导致多态失效。
 
-子类 `StringBox extends Box<String>` 覆写了 `void set(String value)`。在字节码层面，`(Ljava/lang/String;)V` 与 `(Ljava/lang/Object;)V` 属于不同签名——严格来说这是重载而非覆写，会导致多态分派失效。
-
-为了维持多态语义，`javac` 会自动在子类中合成一个带有 `ACC_BRIDGE | ACC_SYNTHETIC` 标志的**桥接方法** `void set(Object)`，内部先执行 `checkcast` 将参数强转为 `String`，再委托给真正的 `void set(String)`。
+为了保持多态语义，`javac` 会自动在子类中合成一个带有 `ACC_BRIDGE | ACC_SYNTHETIC` 标志的**桥接方法（Bridge Method）** `void set(Object)`，在内部先执行 `checkcast` 将实参转为 `String`，再调用真正的 `void set(String)`：
 
 ```java title="BridgeMethodDemo.java"
 import java.lang.reflect.Method;
@@ -129,7 +125,7 @@ public class BridgeMethodDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 value: [jdk21]
@@ -137,7 +133,7 @@ set(String) bridge=false synthetic=false
 set(Object) bridge=true synthetic=true
 ```
 
-对 `BridgeMethodDemo$StringBox` 执行 `javap -c -p` 可以直接看到这两个方法。
+对编译产物 `BridgeMethodDemo$StringBox` 执行 `javap -c -p`，可以看到源码方法与编译器合成的桥接方法并存：
 
 ```text
   void set(java.lang.String);
@@ -157,51 +153,50 @@ set(Object) bridge=true synthetic=true
        8: return
 ```
 
-如果有人用原始类型引用 `Box raw = new StringBox(); raw.set(123);`，运行期会在桥接方法的第 2 条指令 `checkcast java/lang/String` 处立刻抛出 `ClassCastException`，防止非法类型溜进 `StringBox`。
+如果调用方绕过泛型检查使用原始类型 `Box raw = new StringBox(); raw.set(123);`，运行期会在桥接方法的 `checkcast java/lang/String` 处立即抛出 `ClassCastException`，阻止非法类型进入 `StringBox`。
 
-### 擦除并不等于信息全部消失
+### 字节码中的 `Signature` 属性
 
-泛型擦除之后，方法描述符里用的是擦除后的类型。类、字段或方法声明上的泛型信息还能通过 class 文件里的 `Signature` 属性保留。这也是反射能读出一个字段声明为 `List<String>` 的原因。
+类型擦除擦掉的是堆实例上的类型实参以及方法描述符中的泛型参数，但类、父类、接口、字段和方法声明上的泛型签名并未丢失——编译器会将它们写入 class 文件的 `Signature` 属性（JVMS §4.7.9）。运行期反射调用 `Field.getGenericType()`、`Method.getGenericReturnType()` 或 `Class.getGenericSuperclass()` 时读取的正是这份元数据，这也是 JSON 序列化框架与依赖注入容器能够解析字段 `List<String>` 或泛型子类实参的基础。
 
-## 不变性与数组协变对比
+## 数组协变与泛型不变
 
-理解通配符之前，必须先厘清子类型关系中的三个概念：**协变（Covariant）**、**逆变（Contravariant）**与**不变（Invariant）**。
+理解通配符之前，先区分类型系统的三种变型关系：**协变（Covariant）**、**逆变（Contravariant）**与**不变（Invariant）**。以 `Integer` 是 `Number` 的子类型为例：
 
-假设 `Integer` 是 `Number` 的子类型（写作 `Integer <: Number`）。
-
-- **数组是协变的**：`Integer[]` 是 `Number[]` 的子类型。
-- **泛型是不变的**：`List<Integer>` 与 `List<Number>` 之间没有任何继承关系，既不能向上赋值，也不能向下赋值。
+- **数组是协变的**：`Integer[]` 是 `Number[]` 的子类型，允许直接赋值给 `Number[]`。
+- **泛型是不变的**：`List<Integer>` 与 `List<Number>` 之间不存在子类型关系，既不能向上赋值，也不能向下赋值；需要灵活接收子类型或父类型集合时，必须借助通配符建立受控的协变或逆变视图。
 
 ```mermaid
 flowchart TB
-    subgraph ARR["数组: 协变且具体化 (Reified)"]
+    subgraph ARR["数组：协变且具体化 (Reified)"]
         direction TB
-        NA["Number[]"]
-        IA["Integer[]"]
-        IA -->|"子类型 (编译允许赋值)"| NA
+        IA["Integer[]"] -->|"子类型 (编译允许赋值)"| NA["Number[]"]
     end
 
-    subgraph GEN["泛型: 不变且擦除 (Erased)"]
+    subgraph GEN["泛型：不变且擦除 (Erased)"]
         direction TB
-        NL["List of Number"]
         IL["List of Integer"]
+        NL["List of Number"]
         WL["List of ? extends Number"]
         WS["List of ? super Integer"]
-        IL -->|"无直接继承关系"| WL
-        NL -->|"通过通配符建立协变"| WL
-        NL -->|"通过通配符建立逆变"| WS
-        IL -->|"满足下界"| WS
+        IL -.-|"不变 (无子类型关系)"| NL
+        IL -->|"上界通配符协变"| WL
+        NL -->|"上界通配符协变"| WL
+        NL -->|"下界通配符逆变"| WS
+        IL -->|"下界通配符逆变"| WS
     end
 ```
 
-为什么数组允许协变，而泛型坚持不变？数组在运行期保留元素真实类型（具体化，参见 [流程控制与数组](../01-language-basics/02-control-flow-and-arrays.md)），当代码把 `Double` 塞进一个实际指向 `Integer[]` 的 `Number[]` 引用时，JVM 会在数组写入指令 `aastore` 执行运行期检查并抛出 `ArrayStoreException`。而泛型在运行期被擦除，如果允许 `List<Number> nums = ints; nums.add(3.14);`，运行期往列表里放 `Double` 不会报错，直到后续某处从 `ints` 读取元素时才爆出难以定位的 `ClassCastException`。因此 Java 将泛型设计为**默认不变**，把错误拦在编译期。
+数组能够支持协变，是因为数组对象在运行期保留了真实的元素组件类型（具体化，参见 [流程控制与数组](../01-language-basics/02-control-flow-and-arrays.md)）。当代码把 `Double` 写入实际指向 `Integer[]` 的 `Number[]` 引用时，JVM 在 `aastore` 指令处就会检测到类型不匹配并抛出 `ArrayStoreException`。而泛型在运行期没有类型实参信息，如果允许 `List<Number> nums = ints; nums.add(3.14);`，非法写入会在运行期静默成功，直到后续某处按 `Integer` 读取时才抛出难以定位的 `ClassCastException`。因此 Java 将泛型设计为默认不变，把这类错误拦截在编译阶段。
 
 | 对比维度 | 数组 `T[]` | 泛型集合 `List<T>` |
 | :--- | :--- | :--- |
 | 变型规则 | 协变（`Sub[]` 是 `Super[]` 的子类型） | 不变（`List<Sub>` 与 `List<Super>` 无父子关系） |
 | 运行期类型保留 | 具体化（Reified），数组对象自身携带元素类型 | 类型擦除（Erased），实例不携带类型实参 |
-| 错误发现时机 | 非法写入时在运行期抛出 `ArrayStoreException` | 在编译期直接报错拦截 |
-| 基本类型支持 | 支持（`int[]`、`double[]` 等连续内存） | 不支持直接作为类型实参，需用包装类 `Integer` 等 |
+| 错误发现时机 | 非法写入时在运行期抛出 `ArrayStoreException` | 编译期直接报错拦截 |
+| 基本类型支持 | 支持（`int[]`、`double[]` 等连续内存） | 不支持直接作为类型实参，需使用包装类 `Integer` 等 |
+
+下面的程序对比了数组协变的运行期拦截与泛型上界通配符的编译期安全读取：
 
 ```java title="VarianceComparisonDemo.java"
 import java.util.ArrayList;
@@ -218,11 +213,11 @@ public class VarianceComparisonDemo {
             System.out.println("Array runtime error : " + e.getClass().getSimpleName());
         }
 
-        // 泛型不变：下面这行如果取消注释将无法通过编译
+        // 泛型不变：取消下面注释会直接触发编译错误 (incompatible types)
         List<Integer> intList = new ArrayList<>(List.of(1, 2, 3));
-        // List<Number> numList = intList; // 编译错误: incompatible types
+        // List<Number> numList = intList;
 
-        // 借助上界通配符实现安全的只读协变视图
+        // 借助上界通配符实现安全的协变读取
         List<? extends Number> readOnlyNums = intList;
         double sum = 0.0;
         for (Number n : readOnlyNums) {
@@ -233,51 +228,53 @@ public class VarianceComparisonDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 Array runtime error : ArrayStoreException
 Wildcard sum        : 6.0
 ```
 
-## 上界通配符、下界通配符与 PECS 原则
+## 通配符与 PECS 原则
 
-泛型的不变性保证了类型安全，但也限制了 API 的灵活性——一个参数签名为 `sum(List<Number>)` 的方法无法接收 `List<Integer>` 或 `List<Double>`。Java 使用**使用点变型（Use-Site Variance）**通配符来恢复受控的灵活性。
+泛型的不变性守住了类型安全，但也收窄了方法参数的接受范围——形参声明为 `List<Number>` 的求和方法无法直接接收 `List<Integer>` 或 `List<Double>`。Java 在调用点提供**使用点变型（Use-Site Variance）**通配符来恢复受控的通用性。
 
-### 上界通配符 `? extends T`（协变只读）
+### 上界通配符 `? extends T`
 
-`List<? extends Number>` 表示“元素类型是 `Number` 或其某个未知子类的列表”，它可以是 `List<Integer>`、`List<Double>` 或 `List<Number>`。
+`List<? extends Number>` 表示“元素类型为 `Number` 或其某个未知子类的列表”，可以接收 `List<Integer>`、`List<Double>` 或 `List<Number>`。
 
-- **读取安全**：从中取出的元素至少是 `Number`，可以安全按 `Number` 接收。
-- **写入受限**：编译器不知道底层到底是 `List<Integer>` 还是 `List<Double>`，因此除了字面量 `null` 之外，不允许向其 `add` 任何具体元素（包括 `Integer` 或 `Number`）。
+- **读取安全**：取出的元素必然是 `Number` 的实例，可按 `Number` 接收，适合只读取数值的求和方法。
+- **写入受限**：编译器无法确定底层实际是 `List<Integer>` 还是 `List<Double>`，除 `null` 之外禁止调用 `add` 写入任何具体元素（包括 `Integer` 或 `Number`）。
 
-### 下界通配符 `? super T`（逆变可写）
+> 上界通配符只限制将类型参数作为输入的方法调用（如 `add(E)`），并不会把集合变成不可变对象。`clear()`、`remove(int)` 这类不接收 `E` 的结构修改方法以及 `add(null)` 在 `List<? extends Number>` 上依然可以通过编译；运行期能否执行取决于具体集合实现（例如 `ArrayList` 会真正清空，而 `List.of(...)` 会抛出 `UnsupportedOperationException`）。
 
-`List<? super Integer>` 表示“元素类型是 `Integer` 或其某个未知父类的列表”，它可以是 `List<Integer>`、`List<Number>` 或 `List<Object>`。
+### 下界通配符 `? super T`
 
-- **写入安全**：`Integer`（及其子类，若存在）满足所有可能的底层容器要求，可以安全 `add(Integer)`。
-- **读取受限**：底层可能是 `List<Object>`，因此从中取出的元素在编译期只能保证是 `Object`。
+`List<? super Integer>` 表示“元素类型为 `Integer` 或其某个未知父类的列表”，可以接收 `List<Integer>`、`List<Number>` 或 `List<Object>`。
 
-### PECS 原则
+- **写入安全**：`Integer`（及其子类，若存在）满足所有合法底层容器的类型约束，可以安全调用 `add(Integer)`，适合向调用方提供的目标列表中追加整数的方法。
+- **读取受限**：底层容器可能是 `List<Object>`，读出元素时编译器只能保证其类型为 `Object`。
 
-Joshua Bloch 在 *Effective Java* 中将其归纳为 **PECS（Producer Extends, Consumer Super）**。
+### PECS 原则与 API 设计
 
-- 当参数容器**向外生产（提供）**类型为 `T` 的数据时，使用 `<? extends T>`；
-- 当参数容器**向内消费（接收）**类型为 `T` 的数据时，使用 `<? super T>`；
-- 如果同一个参数既要读取又要写入同类型 `T`，则不要使用通配符，直接使用精确类型 `<T>`；
-- 方法的**返回值类型通常不应使用通配符**，否则会把通配符的读写限制强加给所有调用方。
+Joshua Bloch 在 *Effective Java* 中将通配符选型归纳为 **PECS（Producer Extends, Consumer Super）**：
 
-标准库中的 `Collections.copy` 和 `List.sort` 是 PECS 的经典范例。
+- 参数容器向外**生产（提供）**类型为 `T` 的元素时，声明为 `<? extends T>`；
+- 参数容器向内**消费（接收）**类型为 `T` 的元素时，声明为 `<? super T>`；
+- 同一个参数既要读取又要写入精确类型 `T` 时，不使用通配符，直接声明 `<T>`；
+- 方法返回值一般不使用通配符，以免把通配符的读写约束扩散给所有调用方。
+
+标准库中的 `Collections.copy` 与 `List.sort` 直观体现了这一原则：
 
 ```java
 // src 仅负责生产 T，dest 仅负责消费 T
 public static <T> void copy(List<? super T> dest, List<? extends T> src)
 
-// Comparator 消费列表中的元素 E 来做比较，因此接收 Comparator<? super E>
+// Comparator 消费列表中的元素 E 来比较大小，因此接收 Comparator<? super E>
 default void sort(Comparator<? super E> c)
 ```
 
-下面用一个例子看 PECS 在数据搬运与自定义比较器上的应用。
+下面的示例演示 PECS 在数据搬运与自定义比较器复用上的写法：
 
 ```java title="PecsDemo.java"
 import java.util.ArrayList;
@@ -310,28 +307,28 @@ public class PecsDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 sorted numbers : [10, 20, 30, 40]
 reversed sink  : [40, 30, 20, 10]
 ```
 
-## 无界通配符与类型捕获
+## 无界通配符与通配符捕获
 
-### `List<?>`、`List<Object>` 与原始类型 `List` 的区别
+### `List<?>`、`List<Object>` 与原始类型 `List`
 
-当方法只关心集合的结构操作（如计算大小、清空、打印），不依赖具体元素类型时，应使用无界通配符 `List<?>`（等价于 `List<? extends Object>`），而非 `List<Object>` 或原始类型 `List`。
+当方法只关心集合的结构操作（如检查长度、打印元素或交换位置）而不依赖元素具体类型时，应选用无界通配符 `List<?>`（等价于 `List<? extends Object>`），而非 `List<Object>` 或原始类型 `List`：
 
 | 类型声明 | 能否接收 `List<String>` | 能否添加 `"abc"` | 编译期安全性 | 适用场景 |
-| :--- | :---: | :---: | :--- | :--- |
-| `List<Object>` | 否（泛型不变） | 可以 | 完全安全 | 容器本身就是用来存放异构 `Object` 的 |
+| :--- | :--- | :--- | :--- | :--- |
+| `List<Object>` | 否（泛型不变） | 可以 | 完全安全 | 容器本身用于存放异构 `Object` |
 | `List<?>` | 是 | 不行（仅允许 `null`） | 完全安全 | 只读遍历或与元素类型无关的通用操作 |
-| `List`（原始类型） | 是 | 可以（仅报 unchecked 警告） | 不安全，破坏类型不变式 | 仅用于兼容 JDK 5 之前的遗留代码 |
+| `List`（原始类型） | 是 | 可以（仅产生 unchecked 警告） | 不安全，破坏类型不变式 | 仅用于兼容 JDK 5 之前的遗留代码 |
 
-### 通配符捕获（Wildcard Capture）
+### 通配符捕获
 
-因为 `List<?>` 的每个 `?` 都代表某个未知但确定的类型，直接写 `list.set(i, list.get(j))` 无法通过编译（`list.get(j)` 返回 `Object`，不能写回 `List<?>`）。解决方式是引入一个私有的泛型辅助方法，让编译器在调用辅助方法时把未知的 `?` **捕获（Capture）**为确定的类型参数 `T`（标准库 `Collections.swap` 即采用此写法）。
+`List<?>` 中的 `?` 代表某个未知但确定的元素类型，因此直接写 `list.set(i, list.get(j))` 无法通过编译——`list.get(j)` 的静态类型是 `Object`，不能写回 `List<?>`。标准库 `Collections.swap` 采用的解法是引入私有泛型辅助方法，让编译器在调用辅助方法时把 `?` **捕获（Wildcard Capture）**为具体类型变量 `T`：
 
 ```java title="WildcardCaptureDemo.java"
 import java.util.ArrayList;
@@ -342,7 +339,7 @@ public class WildcardCaptureDemo {
         swapHelper(list, i, j);
     }
 
-    // 捕获通配符 ? 为具体类型变量 T，使读写基于同一类型
+    // 将通配符 ? 捕获为具体类型变量 T，使读写基于同一类型
     private static <T> void swapHelper(List<T> list, int i, int j) {
         T tmp = list.get(i);
         list.set(i, list.get(j));
@@ -357,35 +354,35 @@ public class WildcardCaptureDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 after swap : [gamma, beta, alpha]
 ```
 
-## 堆污染与泛型的类型系统限制
+## 堆污染与类型擦除的语言限制
 
-### 堆污染（Heap Pollution）与 `@SafeVarargs`
+### 堆污染与 `@SafeVarargs`
 
-当一个参数化类型的变量指向了不属于该参数化类型的对象时，称为**堆污染**。常见诱因有两种：一是混用原始类型与泛型。二是将泛型与可变参数（`T...`）结合使用。
+当一个参数化类型的变量实际指向了不属于该参数化类型的对象时，称为**堆污染（Heap Pollution）**。常见诱因包括混用原始类型与泛型，以及将泛型与可变参数（`T...`）结合使用。
 
-Java 的可变参数在底层由数组实现，方法签名 `void collect(List<String>... lists)` 在编译后变成 `void collect(List[] lists)`。由于数组是协变的，方法体如果把该数组赋值给 `Object[]` 并覆盖其中的元素，就会在不触发 `ArrayStoreException`（因为数组运行期元素类型只是擦除后的 `List[]`）的情况下污染原泛型数组，最终在读取时抛出 `ClassCastException`。
+可变参数在底层通过数组传递，方法签名 `void collect(List<String>... lists)` 编译后会擦除为 `void collect(List[] lists)`。由于数组协变，方法体若将该数组赋给 `Object[]` 并覆盖其中的槽位，运行期数组元素类型只是 `List`，写入 `List<Integer>` 不会触发 `ArrayStoreException`，直到后续读取 `String` 时才抛出 `ClassCastException`：
 
 ```java title="HeapPollutionDemo.java"
 import java.util.ArrayList;
 import java.util.List;
 
 public class HeapPollutionDemo {
-    // 危险示例：可变参数数组暴露给 Object[] 造成堆污染
+    // 危险示例：可变参数数组经由 Object[] 被写入不兼容列表，引发堆污染
     @SuppressWarnings({"unchecked", "varargs"})
     static void dangerous(List<String>... stringLists) {
-        Object[] array = stringLists;        // 数组协变，运行期类型为 List[]
-        array[0] = List.of(42);              // List<Integer> 擦除后也是 List，写入不报错
-        String first = stringLists[0].get(0); // 编译器插入 checkcast String -> 运行期崩溃
+        Object[] array = stringLists;         // 数组协变，运行期类型为 List[]
+        array[0] = List.of(42);               // List<Integer> 擦除后同样是 List，写入不报错
+        String first = stringLists[0].get(0); // 编译器插入 checkcast String -> 运行期异常
         System.out.println(first);
     }
 
-    // 仅从可变参数数组读取元素，不向数组写入也不向外暴露数组引用
+    // 仅从可变参数数组读取元素，不写入也不向外暴露数组引用
     @SafeVarargs
     static <T> List<T> mergeAll(List<? extends T>... sources) {
         List<T> result = new ArrayList<>();
@@ -406,29 +403,31 @@ public class HeapPollutionDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 merged   : [A, B, C]
 polluted : ClassCastException - class java.lang.Integer cannot be cast to class java.lang.String (java.lang.Integer and java.lang.String are in module java.base of loader 'bootstrap')
 ```
 
-只有当泛型可变参数方法满足两项安全条件——**不向可变参数数组中存入任何对象**，且**不把该数组引用暴露给外部不受信任的代码**——才允许使用 `@SafeVarargs` 抑制调用方的 unchecked 警告。同时 `@SafeVarargs` 只能标注在不能被子类覆写的方法上：`static` 方法、`final` 实例方法、构造器，以及 JDK 9 起允许的 `private` 实例方法。
+只有同时满足两项条件——**不向可变参数数组中写入任何元素**，且**不把该数组引用暴露给外部代码**——才可以标注 `@SafeVarargs` 来抑制调用方的 unchecked 警告。为了防止子类覆写后破坏安全保证，`@SafeVarargs` 只能标注在 `static` 方法、`final` 实例方法、构造器以及 JDK 9 起支持的 `private` 实例方法上。
 
-### 类型擦除导致的六大限制与工程替代方案
+### 类型擦除带来的语法限制与替代方案
 
-由于运行期没有类型实参的具体化信息，Java 语法明确禁止以下操作。
+由于运行期缺失类型实参的具体化信息，Java 语法禁止以下操作，实际工程中通常采用右侧替代方案：
 
 | 限制项 | 非法写法 | 禁用原因 | 工程替代方案 |
 | :--- | :--- | :--- | :--- |
-| 不能用基本类型作类型实参 | `List<int>` | 擦除为 `Object`，基本类型不继承 `Object` | 使用包装类 `List<Integer>` 或基本类型流 `IntStream` / `int[]` |
-| 不能直接实例化类型参数 | `new T()` | 擦除后变为 `new Object()`，无意义且构造器不可知 | 传入工厂 `Supplier<T>` 或 `Class<T>` |
-| 不能创建参数化类型数组 | `new List<String>[10]`、`new T[10]` | 数组需要运行期元素类型做 `aastore` 检查，与擦除冲突 | 优先改用 `List<T>`；确需数组时传入 `IntFunction<T[]>`（如 `String[]::new`） |
+| 不能用基本类型作类型实参 | `List<int>` | 擦除为 `Object`，基本类型不继承 `Object` | 使用包装类 `List<Integer>`，或改用 `IntStream`、`int[]` |
+| 不能直接实例化类型参数 | `new T()` | 擦除后变为 `new Object()`，无法确定目标构造器 | 传入工厂 `Supplier<T>` 或 `Class<T>` |
+| 不能创建参数化类型数组 | `new List<String>[10]`、`new T[10]` | 数组需要运行期元素类型执行 `aastore` 检查，与擦除冲突 | 优先使用 `List<T>`；确需数组时传入 `IntFunction<T[]>`（如 `String[]::new`） |
 | 不能对参数化类型做 `instanceof` | `obj instanceof List<String>` | 运行期无法验证泛型实参 | 使用无界通配符 `obj instanceof List<?>` |
-| 不能在静态上下文引用类类型参数 | `static T instance;` | 静态成员归属于整个类，与某个具体实例化参数无关 | 改为方法级泛型参数 `static <E> E create(...)` |
-| 不能捕获或继承泛型异常 | `class MyEx<T> extends Exception` / `catch (T e)` | 异常处理表按具体字节码类名匹配，擦除后无法区分 | 仅在 `throws T` 中声明已声明的类型参数，不定义泛型异常类 |
+| 不能在静态上下文引用类类型参数 | `static T instance;` | 静态成员归属类本身，不随具体实例化参数变化 | 改为方法级泛型参数 `static <E> E create(...)` |
+| 不能捕获或继承泛型异常 | `class MyEx<T> extends Exception` / `catch (T e)` | 异常表按具体字节码类名匹配，擦除后无法区分 | 可在 `throws T` 中声明已限定的异常类型参数，不定义泛型异常类 |
 
-> `new List<?>[10]` 是合法的，因为无界通配符的数组属于可具体化类型（Reifiable Type），但实际开发中仍应优先用 `List<List<T>>` 替代泛型数组。
+> `new List<?>[10]` 语法上是合法的，因为无界通配符数组属于可具体化类型（Reifiable Type）；但业务代码中仍应优先选择 `List<List<T>>` 而非泛型数组。
+
+下面的示例用 `Supplier<T>` 和 `IntFunction<T[]>` 分别替代 `new T()` 与 `new T[size]`：
 
 ```java title="ErasureWorkaroundDemo.java"
 import java.util.Arrays;
@@ -459,24 +458,18 @@ public class ErasureWorkaroundDemo {
 }
 ```
 
-**输出**
+输出：
 
 ```text
 created : factory-created
 array   : [java, 21, lts] (String[])
 ```
 
-## 注意事项
-
-只需要求和的方法可以接收 `List<? extends Number>`。要把一批整数追加到调用方给的列表中，可以接收 `List<? super Integer>`。
-
-上界通配符并不会把列表变成只读集合。即使不能随便往里面加数，`clear()` 仍然能通过编译，执行时能否清空取决于具体实现。
-
 ## 习题
 
-??? question "习题 1　分析擦除引发的重载冲突与运行期类型行为"
+??? question "习题 1：分析类型擦除引发的重载冲突与运行期元数据"
 
-    观察下面两段代码，回答问题。
+    观察下面两段代码并回答问题：
 
     ```java
     // 片段 A
@@ -494,12 +487,12 @@ array   : [java, 21, lts] (String[])
 
     ??? note "参考解答"
 
-        1. **不能通过编译**。`List<String>` 与 `List<Integer>` 经过类型擦除后，两个方法的字节码签名都是 `handle(Ljava/util/List;)V`，在同一个类中构成了重复的方法签名（`name clash: both methods have same erasure`）。即使两个方法仅返回值不同，在 Java 源码层面也不构成合法重载。
-        2. **`new SubGeneric()` 可以在运行期解析出 `String`，而 `new ArrayList<String>()` 不能**。
-           - `new ArrayList<String>()` 的父类声明是 `AbstractList<E>`（类型变量未绑定为具体类型），而堆对象本身不保存 `<String>`；
-           - `SubGeneric` 在**类定义层**明确继承了 `ArrayList<String>`，编译器会将 `Ljava/util/ArrayList<Ljava/lang/String;>;` 写入 `SubGeneric.class` 的 `Signature` 属性中，因此运行期可通过 `ParameterizedType` 读到实际类型参数 `String.class`。
+        1. **不能通过编译**。`List<String>` 与 `List<Integer>` 经过类型擦除后，两个方法的字节码签名都是 `handle(Ljava/util/List;)V`，在同一个类中构成重复签名（`name clash: both methods have same erasure`）。即使修改返回值类型，在 Java 源码层也不构成合法重载。
+        2. **`new SubGeneric()` 可以在运行期解析出 `String`，而 `new ArrayList<String>()` 不能**：
+           - `new ArrayList<String>()` 的父类声明是 `AbstractList<E>`（类型变量尚未绑定到具体类型），堆对象自身不保存 `<String>`；
+           - `SubGeneric` 在**类定义层**明确继承了 `ArrayList<String>`，编译器会将 `Ljava/util/ArrayList<Ljava/lang/String;>;` 写入 `SubGeneric.class` 的 `Signature` 属性中，运行期可通过 `ParameterizedType` 读到实际类型参数 `String.class`。
 
-        验证代码。
+        验证程序：
 
         ```java title="Ex1ErasureMetadata.java"
         import java.lang.reflect.ParameterizedType;
@@ -521,31 +514,31 @@ array   : [java, 21, lts] (String[])
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         ArrayList -> E
         SubGeneric -> class java.lang.String
         ```
 
-??? question "习题 2　用 PECS 原则设计泛型聚合过滤方法"
+??? question "习题 2：按 PECS 原则改进泛型过滤方法"
 
-    现有如下方法签名，需求是从 `source` 中筛选出满足 `predicate` 的元素，将其添加到 `target` 中，并返回满足条件的元素个数。
+    现有如下方法签名，目标是从 `source` 中筛选满足 `predicate` 的元素，将其添加到 `target` 中并返回匹配的元素个数：
 
     ```java
     static <T> int filterInto(List<T> source, List<T> target, Predicate<T> predicate)
     ```
 
     1. 为什么该签名在传入 `List<Integer>` 作为 `source`、`List<Number>` 作为 `target`、`Predicate<Number>` 作为 `predicate` 时无法编译？
-    2. 请按 PECS 原则改进该方法签名并编写完整验证程序。
+    2. 按 PECS 原则改进该方法签名并编写完整验证程序。
 
     ??? note "参考解答"
 
-        1. 因为泛型是不变的，当 `source` 为 `List<Integer>` 时，类型参数 `T` 推断为 `Integer`，而 `target`（`List<Number>`）与 `predicate`（`Predicate<Number>`）都无法匹配 `List<Integer>` 和 `Predicate<Integer>`。
-        2. 按 PECS 原则分析角色：
-           - `source` 只读提供元素（Producer）→ `List<? extends T>`；
+        1. 泛型默认不变。当 `source` 为 `List<Integer>` 时，若将 `T` 推断为 `Integer`，`target`（`List<Number>`）与 `predicate`（`Predicate<Number>`）都无法匹配 `List<Integer>` 和 `Predicate<Integer>`；若将 `T` 推断为 `Number`，`source` 又无法匹配 `List<Number>`。
+        2. 按 PECS 原则划分各参数的数据流向：
+           - `source` 只负责提供元素（Producer）→ `List<? extends T>`；
            - `target` 接收写入元素（Consumer）→ `List<? super T>`；
-           - `predicate` 接收元素做判定（Consumer）→ `Predicate<? super T>`。
+           - `predicate` 消费元素执行判定（Consumer）→ `Predicate<? super T>`。
 
         ```java title="Ex2PecsFilter.java"
         import java.util.ArrayList;
@@ -577,27 +570,27 @@ array   : [java, 21, lts] (String[])
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         matched   : 3
         positives : [12, 7, 20]
         ```
 
-??? question "习题 3　实现类型安全的异构容器（Typesafe Heterogeneous Container）"
+??? question "习题 3：实现类型安全的异构容器 `TypedContext`"
 
-    当需要将不同类型的值存放在同一个配置容器中并避免外部强转时，可以把键参数化为 `Class<T>`，而不是把整个容器参数化。请实现一个 `TypedContext` 类。
+    当需要在同一个配置容器中存放多种类型的值并避免外部强转时，可以把键参数化为 `Class<T>` 而非把整个容器参数化。请实现 `TypedContext`：
 
     1. 内部使用 `Map<Class<?>, Object>` 存储数据；
     2. 提供 `public <T> void put(Class<T> type, T instance)` 方法，拒绝 `null` 的 `type` 并使用 `type.cast(instance)` 防止原始类型调用导致的堆污染；
-    3. 提供 `public <T> T get(Class<T> type)` 方法，返回精确的 `T` 类型实例（不存在返回 `null`）；
-    4. 演示存入 `String`、`Integer`、`Class<?>`（或自定义 `record`）并安全取出，同时说明该模式的局限性（为何无法区分 `List<String>` 与 `List<Integer>`）。
+    3. 提供 `public <T> T get(Class<T> type)` 方法，返回精确的 `T` 类型实例（不存在时返回 `null`）；
+    4. 演示存入 `String`、`Integer` 和自定义 `record` 并安全取出，同时说明该模式为何无法区分 `List<String>` 与 `List<Integer>`。
 
     ??? note "参考解答"
 
-        通过将 `Class<T>` 作为类型令牌（Type Token），每个条目都可以拥有独立的类型关联。调用 `type.cast(...)` 会在运行期校验值的类型，既消除了 unchecked 强制转型警告，又能在写入端挡住原始类型强塞非法值的堆污染。
+        以 `Class<T>` 作为类型令牌（Type Token），每个键值对都可以独立绑定自己的类型关系。写入与读取两端都调用 `type.cast(...)`，既能消除 unchecked 强转警告，又能在写入端挡住通过原始类型强塞非法值的堆污染。
 
-        局限性在于：由于类型擦除，Java 不存在 `List<String>.class` 这样的字面量（只有 `List.class`），因此基于 `Class<T>` 的异构容器不能直接区分同一原始类型的不同泛型实参。若需支持参数化类型键，需改用基于匿名子类捕获 `Type` 的超类型令牌（Super Type Token）。
+        该模式的局限来自类型擦除：Java 不存在 `List<String>.class` 这样的类字面量（只有 `List.class`），因此基于 `Class<T>` 的异构容器无法区分同一原始类型的不同泛型实参。需要支持参数化类型键时，可改用通过匿名子类捕获 `Type` 的超类型令牌（Super Type Token）。
 
         ```java title="Ex3TypedContext.java"
         import java.util.HashMap;
@@ -633,7 +626,7 @@ array   : [java, 21, lts] (String[])
         }
         ```
 
-        **输出**
+        输出：
 
         ```text
         name : order-service
